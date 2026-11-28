@@ -64,7 +64,7 @@ public sealed class App : Application
             var sessionStore = new JsonSessionStore();
             _viewModel = new MainViewModel(autostart, settingsStore, initialLanguage);
             _mainWindow = new MainWindow { DataContext = _viewModel };
-            _boardHttp = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false });
+            _boardHttp = new HttpClient(BoardHttpHandler.Create());
             _sources = new AppSources(
                 _viewModel,
                 () => new BridgeEngine(new WinRtRscPeripheralServer(), new WinRtR2ClientFactory(), sessionStore),

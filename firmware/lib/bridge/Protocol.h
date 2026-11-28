@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <deque>
 #include <optional>
-#include <string_view>
 
 namespace treadpod {
 
@@ -29,7 +28,6 @@ struct R2Status {
 };
 
 std::optional<R2Status> parseStatus(const uint8_t* packet, std::size_t size);
-bool isKingSmithName(std::string_view name);
 bool isKnownBeltState(uint8_t state);
 uint8_t toRscCadence(int stepsPerMinute);
 Measurement encodeMeasurement(double speedKmh, int stepsPerMinute);

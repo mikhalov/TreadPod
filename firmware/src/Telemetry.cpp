@@ -1,7 +1,10 @@
 #include "Telemetry.h"
 
 #include <LittleFS.h>
+#include <NimBLEAddress.h>
+#include <Preferences.h>
 #include <WebServer.h>
+#include <cJSON.h>
 #include <esp_timer.h>
 #include <freertos/queue.h>
 #include <sys/stat.h>
@@ -14,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <mutex>
 
 namespace treadpod {
 namespace {
@@ -57,6 +61,13 @@ QueueHandle_t workoutQueue = nullptr;
 bool mounted = false;
 TimeMs nextFlush = 0;
 TimeMs retryWorkoutAt = 0;
+
+constexpr char kTreadmillKey[] = "peer";
+static_assert(sizeof(TreadmillAddress) == 7);
+Preferences treadmillPreferences;
+bool treadmillNvsReady = false;
+std::mutex treadmillMutex;
+TreadmillBinding treadmill;
 
 uint64_t eventHead() {
     portENTER_CRITICAL(&eventLock);
@@ -304,6 +315,76 @@ const char* workoutEndName(WorkoutEnd reason) {
 
 void initTelemetry() {
     workoutQueue = xQueueCreateStatic(kWorkoutQueueSize, sizeof(PendingWorkout), workoutQueueData, &workoutQueueControl);
+    treadmillNvsReady = treadmillPreferences.begin("treadmill");
+    if (!treadmillNvsReady) {
+        logEvent("R2 could not open treadmill NVS");
+    } else if (treadmillPreferences.isKey(kTreadmillKey)) {
+        const auto size = treadmillPreferences.getBytesLength(kTreadmillKey);
+        std::string record(size, '\0');
+        TreadmillAddress address{};
+        if (size >= sizeof(address) && treadmillPreferences.getBytes(kTreadmillKey, record.data(), size) == size) {
+            std::memcpy(&address, record.data(), sizeof(address));
+            treadmill.saved = address;
+            treadmill.name = record.substr(sizeof(address));
+        } else {
+            logEvent("R2 could not read saved treadmill from NVS");
+        }
+    }
+}
+
+TreadmillBinding treadmillBinding() {
+    const std::lock_guard<std::mutex> lock(treadmillMutex);
+    return treadmill;
+}
+
+void rememberTreadmill(const TreadmillCandidate& candidate, uint32_t searchRevision) {
+    const std::lock_guard<std::mutex> lock(treadmillMutex);
+    treadmill.name = candidate.name;
+    // A discovery already underway when /forget arrived may connect, then the next search starts fresh.
+    if (searchRevision != treadmill.revision) {
+        return;
+    }
+    const auto& address = candidate.address;
+    std::string record(reinterpret_cast<const char*>(&address), sizeof(address));
+    record += candidate.name;
+    if (treadmillNvsReady && treadmillPreferences.putBytes(kTreadmillKey, record.data(), record.size()) == record.size()) {
+        treadmill.saved = address;
+        logEvent("R2 accepted and saved %s", NimBLEAddress(address.bytes.data(), address.type).toString().c_str());
+    } else {
+        logEvent("R2 accepted but could not save treadmill to NVS");
+    }
+}
+
+void sendTreadmill(WebServer& server) {
+    logEvent("HTTP GET /treadmill");
+    const auto binding = treadmillBinding();
+    auto* json = cJSON_CreateObject();
+    const auto* saved = binding.saved
+        ? cJSON_AddStringToObject(json, "saved", NimBLEAddress(binding.saved->bytes.data(), binding.saved->type).toString().c_str())
+        : cJSON_AddNullToObject(json, "saved");
+    auto* body = saved && cJSON_AddStringToObject(json, "name", binding.name.c_str()) ? cJSON_PrintUnformatted(json) : nullptr;
+    cJSON_Delete(json);
+    if (body) {
+        server.send(200, "application/json", body);
+        cJSON_free(body);
+    } else {
+        server.send(500);
+    }
+}
+
+void forgetTreadmill(WebServer& server) {
+    bool cleared;
+    {
+        const std::lock_guard<std::mutex> lock(treadmillMutex);
+        cleared = treadmillNvsReady &&
+                  (!treadmillPreferences.isKey(kTreadmillKey) || treadmillPreferences.remove(kTreadmillKey));
+        if (cleared) {
+            treadmill.saved.reset();
+            ++treadmill.revision;
+        }
+    }
+    logEvent("HTTP POST /treadmill/forget, %s", cleared ? "cleared" : "NVS error");
+    server.send(cleared ? 204 : 500);
 }
 
 void logEvent(const char* format, ...) {

@@ -164,12 +164,11 @@ WatchPeers watchPeers;
 class R2Link : private NimBLEScanCallbacks, private NimBLEClientCallbacks {
 public:
     bool allocate() {
-        candidateQueue_ = xQueueCreate(1, sizeof(Candidate));
         packetQueue_ = xQueueCreate(16, sizeof(Packet));
         packetMutex_ = xSemaphoreCreateMutex();
         connectionUpdates_ = xQueueCreate(1, sizeof(ConnectionUpdate));
-        discoveryResults_ = xQueueCreate(1, sizeof(NimBLERemoteCharacteristic*));
-        return candidateQueue_ && packetQueue_ && packetMutex_ && connectionUpdates_ && discoveryResults_ &&
+        discoveryResults_ = xQueueCreate(1, sizeof(DiscoveryResult));
+        return packetQueue_ && packetMutex_ && connectionUpdates_ && discoveryResults_ &&
                xTaskCreate(discoveryTask, "R2 GATT", 4096, this, 1, &discoveryTask_) == pdPASS;
     }
 
@@ -198,7 +197,17 @@ public:
             scanResult_ = ScanResult::Failed;
             return;
         }
-        xQueueReset(candidateQueue_);
+        const auto binding = treadmillBinding();
+        searchRevision_ = binding.revision;
+        const auto plan = planTreadmillSearch(binding.saved);
+        const auto* address = std::get_if<TreadmillAddress>(&plan);
+        usingSavedAddress_ = address != nullptr;
+        if (address) {
+            candidate_ = {*address, {}, 0};
+            connectCandidate();
+            return;
+        }
+
         scanEnded_ = false;
         if (!scanner_->start(kScanTimeoutMs, false, false)) {
             fail("R2 could not start scan");
@@ -206,8 +215,8 @@ public:
         }
         scanPending_ = true;
         stage_ = Stage::Scanning;
-        Serial.println("R2 scanning for KS devices");
-        logEvent("R2 scanning for KS devices");
+        Serial.println("R2 scanning for KS or FE00 devices");
+        logEvent("R2 scanning for KS or FE00 devices");
     }
 
     void service() {
@@ -224,40 +233,48 @@ public:
             scanPending_ = false;
         }
 
-        NimBLERemoteCharacteristic* writer = nullptr;
-        if (discoveryPending_ && xQueueReceive(discoveryResults_, &writer, 0) == pdTRUE) {
+        DiscoveryResult discovery;
+        if (discoveryPending_ && xQueueReceive(discoveryResults_, &discovery, 0) == pdTRUE) {
             discoveryPending_ = false;
             if (stage_ == Stage::Discovering) {
-                if (writer && client_->isConnected() && attemptPending_) {
-                    writer_ = writer;
+                if (discovery.writer && client_->isConnected() && attemptPending_) {
+                    writer_ = discovery.writer;
                     stage_ = Stage::Ready;
                     scanResult_ = ScanResult::Connected;
-                    Serial.printf("R2 connected to %s (read-only FE00)\n", candidate_.name);
-                    logEvent("R2 ready, device=%s (read-only FE00)", candidate_.name);
+                    const auto address = candidateAddress().toString();
+                    Serial.printf("R2 connected to %s (read-only FE00)\n", address.c_str());
+                    logEvent("R2 accepted %s (read-only FE00)", address.c_str());
+                    if (!usingSavedAddress_) {
+                        rememberTreadmill(candidate_, searchRevision_);
+                        candidates_ = {};
+                    }
                 } else {
-                    fail("R2 FE00 discovery or FE01 subscription failed");
+                    rejectAttempt(discovery.failure ? discovery.failure : "connection dropped during discovery");
                 }
             }
         }
 
         switch (stage_) {
-            case Stage::Scanning: {
-                // Keep scan responses available for name matching and let the host finish the scan.
+            case Stage::Scanning:
                 if (!scanPending_) {
-                    if (xQueueReceive(candidateQueue_, &candidate_, 0) == pdTRUE) {
-                        logEvent("R2 found, device=%s", candidate_.name);
-                        connectCandidate();
-                    } else {
-                        fail("R2 not found (KS Fit connected or treadmill off?)");
+                    // NimBLE has merged the advertisements and active-scan responses.
+                    const NimBLEUUID fe00(uint16_t{0xfe00});
+                    for (const auto* device : scanner_->getResults()) {
+                        const auto address = device->getAddress();
+                        TreadmillCandidate candidate{{{}, address.getType()}, device->getName(), device->getRSSI()};
+                        const auto* bytes = address.getVal();
+                        std::reverse_copy(bytes, bytes + candidate.address.bytes.size(), candidate.address.bytes.begin());
+                        candidates_.add(std::move(candidate), device->isAdvertisingService(fe00));
                     }
+                    scanner_->clearResults();
+                    connectNextCandidate();
                 }
                 break;
-            }
             case Stage::Connecting:
                 if (event == ConnectionEvent::Ended) {
-                    fail("R2 connection failed");
+                    rejectAttempt("connection failed");
                 } else if (nowMs() >= connectDeadline_) {
-                    fail("R2 connection timed out");
+                    rejectAttempt("connection timed out");
                 } else if (event == ConnectionEvent::Connected) {
                     stage_ = Stage::Discovering;
                     discoveryPending_ = true;
@@ -266,7 +283,7 @@ public:
                 break;
             case Stage::Discovering:
                 if (event == ConnectionEvent::Ended) {
-                    fail("R2 connection dropped during discovery");
+                    rejectAttempt("connection dropped during discovery");
                 }
                 break;
             case Stage::Closing:
@@ -308,6 +325,8 @@ public:
 
     void close() {
         scanResult_ = ScanResult::Pending;
+        tryNextCandidate_ = false;
+        candidates_ = {};
         if (stage_ == Stage::Idle || stage_ == Stage::Closing) {
             return;
         }
@@ -323,9 +342,9 @@ private:
         uint32_t attempt;
         ConnectionEvent event;
     };
-    struct Candidate {
-        ble_addr_t address;
-        char name[32];
+    struct DiscoveryResult {
+        NimBLERemoteCharacteristic* writer;
+        const char* failure;
     };
     struct Packet {
         Timestamp stamp;
@@ -340,15 +359,6 @@ private:
                 workoutStart_ = packet.stamp;
                 logEvent("Workout started");
             }
-        }
-    }
-
-    void onResult(const NimBLEAdvertisedDevice* device) override {
-        const auto name = device->getName();
-        if (isKingSmithName(name)) {
-            Candidate candidate{*device->getAddress().getBase(), {}};
-            std::snprintf(candidate.name, sizeof(candidate.name), "%s", name.c_str());
-            xQueueSend(candidateQueue_, &candidate, 0);
         }
     }
 
@@ -403,13 +413,34 @@ private:
         }
     }
 
+    NimBLEAddress candidateAddress() const {
+        return NimBLEAddress(candidate_.address.bytes.data(), candidate_.address.type);
+    }
+
+    void connectNextCandidate() {
+        // The completed scan contributes each address once. Consuming it keeps rejections out of this search.
+        if (auto next = candidates_.takeNext()) {
+            candidate_ = std::move(*next);
+            connectCandidate();
+        } else {
+            fail("R2 not found (KS Fit connected or treadmill off?)");
+        }
+    }
+
     void connectCandidate() {
-        Serial.printf("R2 connecting to %s\n", candidate_.name);
+        const auto address = candidateAddress();
+        const auto text = address.toString();
+        if (usingSavedAddress_) {
+            logEvent("R2 connecting to saved address %s", text.c_str());
+        } else {
+            logEvent("R2 trying candidate %s, RSSI=%d", text.c_str(), candidate_.rssi);
+        }
+        Serial.printf("R2 connecting to %s\n", text.c_str());
         xQueueReset(packetQueue_);
         ++attempt_;
         connectDeadline_ = nowMs() + kConnectDeadlineMs;
-        if (!client_->connect(NimBLEAddress(candidate_.address), true, true, false)) {
-            fail("R2 could not start connection");
+        if (!client_->connect(address, true, true, false)) {
+            rejectAttempt("could not start connection");
             return;
         }
         attemptPending_ = true;
@@ -420,22 +451,25 @@ private:
         auto& link = *static_cast<R2Link*>(context);
         for (;;) {
             ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-            auto* writer = link.discover();
-            xQueueSend(link.discoveryResults_, &writer, 0);
+            const auto result = link.discover();
+            xQueueSend(link.discoveryResults_, &result, 0);
         }
     }
 
-    NimBLERemoteCharacteristic* discover() {
+    DiscoveryResult discover() {
         // NimBLE's discovery and CCCD APIs block. Keep the watch's 1 Hz loop independent.
         auto* service = client_->getService("FE00");
-        if (!service) {
-            return nullptr;
+        auto* notify = service ? service->getCharacteristic("FE01") : nullptr;
+        auto* writer = service ? service->getCharacteristic("FE02") : nullptr;
+        const TreadmillService profile{service != nullptr, notify && notify->canNotify(),
+                                       writer && writer->canWriteNoResponse()};
+        switch (checkTreadmillService(profile)) {
+            case TreadmillServiceCheck::NoFe00: return {nullptr, "no FE00"};
+            case TreadmillServiceCheck::InvalidCharacteristics: return {nullptr, "invalid FE01 or FE02"};
+            case TreadmillServiceCheck::Accepted: break;
         }
-        auto* notify = service->getCharacteristic("FE01");
-        auto* writer = service->getCharacteristic("FE02");
-        if (!writer || !writer->canWriteNoResponse() || !notify || !notify->canNotify() ||
-            !notify->getDescriptor(NimBLEUUID(uint16_t{0x2902}))) {
-            return nullptr;
+        if (!notify->getDescriptor(NimBLEUUID(uint16_t{0x2902}))) {
+            return {nullptr, "missing FE01 CCCD"};
         }
         const bool subscribed = notify->subscribe(true, [this](NimBLERemoteCharacteristic*, uint8_t* data,
                                                                size_t size, bool) {
@@ -451,7 +485,19 @@ private:
                 xSemaphoreGive(packetMutex_);
             }
         });
-        return subscribed ? writer : nullptr;
+        return subscribed ? DiscoveryResult{writer, nullptr} : DiscoveryResult{nullptr, "FE01 subscription failed"};
+    }
+
+    void rejectAttempt(const char* reason) {
+        Serial.printf("R2 connection rejected: %s\n", reason);
+        if (usingSavedAddress_) {
+            logEvent("R2 saved treadmill connection failed: %s", reason);
+            fail("R2 not found (saved treadmill unavailable)");
+        } else {
+            logEvent("R2 candidate %s rejected: %s", candidateAddress().toString().c_str(), reason);
+            tryNextCandidate_ = true;
+            stage_ = Stage::Closing;
+        }
     }
 
     void fail(const char* message) {
@@ -467,19 +513,22 @@ private:
             ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &closeEvent_);
         } else if (!discoveryPending_ && !scanPending_) {
             stage_ = Stage::Idle;
+            if (std::exchange(tryNextCandidate_, false)) {
+                connectNextCandidate();
+            }
         }
     }
 
     NimBLEScan* scanner_ = nullptr;
     NimBLEClient* client_ = nullptr;
     NimBLERemoteCharacteristic* writer_ = nullptr;
-    QueueHandle_t candidateQueue_ = nullptr;
     QueueHandle_t packetQueue_ = nullptr;
     SemaphoreHandle_t packetMutex_ = nullptr;
     QueueHandle_t connectionUpdates_ = nullptr;
     QueueHandle_t discoveryResults_ = nullptr;
     TaskHandle_t discoveryTask_ = nullptr;
-    Candidate candidate_{};
+    TreadmillCandidates candidates_;
+    TreadmillCandidate candidate_{};
     std::atomic<bool> scanEnded_{false};
     std::atomic<uint32_t> attempt_{0};
     std::atomic<uint32_t> closingAttempt_{0};
@@ -492,9 +541,12 @@ private:
     Stage stage_ = Stage::Idle;
     ScanResult scanResult_ = ScanResult::Pending;
     TimeMs connectDeadline_ = 0;
+    uint32_t searchRevision_ = 0;
     bool scanPending_ = false;
     bool attemptPending_ = false;
     bool discoveryPending_ = false;
+    bool usingSavedAddress_ = false;
+    bool tryNextCandidate_ = false;
     Workout workout_;
     Timestamp workoutStart_{};
 };
@@ -714,6 +766,8 @@ void wifiTask(void*) {
     server.on("/status", HTTP_GET, [&server] { sendStatus(server); });
     server.on("/workouts", HTTP_GET, [&server] { sendWorkouts(server); });
     server.on("/log", HTTP_GET, [&server] { sendLog(server); });
+    server.on("/treadmill", HTTP_GET, [&server] { sendTreadmill(server); });
+    server.on("/treadmill/forget", HTTP_POST, [&server] { forgetTreadmill(server); });
     server.begin();
     for (;;) {
         serviceTelemetry();

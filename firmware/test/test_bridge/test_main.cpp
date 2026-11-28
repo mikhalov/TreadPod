@@ -1,6 +1,7 @@
 #include <unity.h>
 
 #include <Bridge.h>
+#include <Treadmill.h>
 #include <Workout.h>
 
 #include <array>
@@ -56,15 +57,56 @@ void rejects_invalid_r2_status() {
     TEST_ASSERT_FALSE(parseStatus(packet.data(), packet.size()).has_value());
 }
 
-void matches_king_smith_prefix_and_read_only_packets() {
-    TEST_ASSERT_TRUE(isKingSmithName("KS-SC-BLR2C"));
-    TEST_ASSERT_TRUE(isKingSmithName("ks-sc-blr2c"));
-    TEST_ASSERT_FALSE(isKingSmithName("KS-REMOTE-01"));  // the treadmill's remote, seen 2026-11-28
-    TEST_ASSERT_FALSE(isKingSmithName("ks-R2"));
-    TEST_ASSERT_FALSE(isKingSmithName(""));
-    TEST_ASSERT_FALSE(isKingSmithName("K"));
-    TEST_ASSERT_FALSE(isKingSmithName("R2-KS"));
+constexpr TreadmillAddress remoteAddress{{1, 2, 3, 4, 5, 6}, 0};
+constexpr TreadmillAddress beltAddress{{7, 8, 9, 10, 11, 12}, 1};
 
+void tries_the_ks_remote_but_rejects_it_without_fe00() {
+    TreadmillCandidates candidates;
+    candidates.add({remoteAddress, "KS-REMOTE-01", -40}, false);
+    const auto remote = candidates.takeNext();
+    TEST_ASSERT_TRUE(remote.has_value());
+    TEST_ASSERT_TRUE(remote->address == remoteAddress);
+    TEST_ASSERT_TRUE(checkTreadmillService({false, false, false}) == TreadmillServiceCheck::NoFe00);
+}
+
+void accepts_a_treadmill_with_a_different_name_and_verified_fe00() {
+    TreadmillCandidates candidates;
+    candidates.add({beltAddress, "WalkingPad", -50}, true);
+    const auto belt = candidates.takeNext();
+    TEST_ASSERT_TRUE(belt.has_value());
+    TEST_ASSERT_TRUE(belt->address == beltAddress);
+    TEST_ASSERT_TRUE(checkTreadmillService({true, true, true}) == TreadmillServiceCheck::Accepted);
+    TEST_ASSERT_TRUE(checkTreadmillService({true, false, true}) == TreadmillServiceCheck::InvalidCharacteristics);
+    TEST_ASSERT_TRUE(checkTreadmillService({true, true, false}) == TreadmillServiceCheck::InvalidCharacteristics);
+}
+
+void tries_candidates_once_in_descending_rssi_order() {
+    TreadmillCandidates candidates;
+    candidates.add({remoteAddress, "ks-remote-01", -80}, false);
+    candidates.add({beltAddress, "KS", -60}, false);
+    candidates.add({remoteAddress, "ks-remote-01", -40}, false);
+    candidates.add({{}, "R2-KS", -20}, false);
+    candidates.add({{}, "K", -20}, false);
+    candidates.add({{}, "", -20}, false);
+    const auto first = candidates.takeNext();
+    TEST_ASSERT_TRUE(first.has_value());
+    TEST_ASSERT_TRUE(first->address == remoteAddress);
+    const auto second = candidates.takeNext();
+    TEST_ASSERT_TRUE(second.has_value());
+    TEST_ASSERT_TRUE(second->address == beltAddress);
+    TEST_ASSERT_FALSE(candidates.takeNext().has_value());
+}
+
+void uses_the_saved_address_and_type_directly() {
+    TEST_ASSERT_TRUE(std::holds_alternative<DiscoverTreadmill>(planTreadmillSearch(std::nullopt)));
+    const auto plan = planTreadmillSearch(beltAddress);
+    const auto* address = std::get_if<TreadmillAddress>(&plan);
+    TEST_ASSERT_NOT_NULL(address);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(beltAddress.bytes.data(), address->bytes.data(), beltAddress.bytes.size());
+    TEST_ASSERT_EQUAL_UINT8(1, address->type);
+}
+
+void matches_read_only_packets() {
     const uint8_t askStats[] = {0xf7, 0xa2, 0, 0, 0xa2, 0xfd};
     const uint8_t feature[] = {0, 0};
     TEST_ASSERT_EQUAL_UINT8_ARRAY(askStats, kAskStats.data(), kAskStats.size());
@@ -391,7 +433,11 @@ int main() {
     UNITY_BEGIN();
     RUN_TEST(parses_valid_r2_status);
     RUN_TEST(rejects_invalid_r2_status);
-    RUN_TEST(matches_king_smith_prefix_and_read_only_packets);
+    RUN_TEST(tries_the_ks_remote_but_rejects_it_without_fe00);
+    RUN_TEST(accepts_a_treadmill_with_a_different_name_and_verified_fe00);
+    RUN_TEST(tries_candidates_once_in_descending_rssi_order);
+    RUN_TEST(uses_the_saved_address_and_type_directly);
+    RUN_TEST(matches_read_only_packets);
     RUN_TEST(matches_verified_rsc_bytes);
     RUN_TEST(halves_rsc_cadence_rounding_to_even_and_caps_it);
     RUN_TEST(cadence_handles_window_gap_and_counter_reset);

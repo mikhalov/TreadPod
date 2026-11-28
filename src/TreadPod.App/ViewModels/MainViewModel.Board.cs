@@ -3,6 +3,7 @@ using System.Windows.Input;
 using TreadPod.App.Platform;
 using TreadPod.Core.Board;
 using TreadPod.Core.Bridge;
+using TreadPod.Core.Protocol;
 
 namespace TreadPod.App.ViewModels;
 
@@ -105,7 +106,8 @@ public sealed partial class MainViewModel
         OnPropertyChanged(nameof(Source));
         OnPropertyChanged(nameof(IsBoard));
         OnPropertyChanged(nameof(IsPcBridge));
-        OnPropertyChanged(nameof(ShowPcRunning));
+        OnPropertyChanged(nameof(ShowRunningHero));
+        OnPropertyChanged(nameof(ShowBoardDetails));
         OnPropertyChanged(nameof(ShowPcIdle));
         NotifySourceTextProperties();
         if (!reset)
@@ -276,6 +278,26 @@ public sealed partial class MainViewModel
         SpeedText = NumberWithUnit(_boardUnreachable ? 0 : _lastBoardStatus?.Kmh, "0.0", Text.SpeedUnit);
         CadenceText = NumberWithUnit(_boardUnreachable ? 0 : _lastBoardStatus?.Spm, "0", Text.CadenceUnit);
         StepsText = live?.Steps is { } steps ? FormatThousands(steps) : Unknown;
+
+        var running = _currentPhase == BridgePhase.Running;
+        var kmh = live?.Kmh ?? 0;
+        PaceText = running ? RscProtocol.FormatPace(kmh, Text.PaceUnit) : Unknown;
+        ShowLowSpeedPaceNote = running && kmh < 2.5;
+        // The board's /status has no belt time or distance, the workout summary has them.
+        TimeDistanceText = Unknown;
+        if (running)
+        {
+            _speedHistory.Add(kmh);
+            if (_speedHistory.Count > MaxSparkPoints)
+            {
+                _speedHistory.RemoveAt(0);
+            }
+        }
+        else if (!_boardUnreachable)
+        {
+            _speedHistory.Clear();
+        }
+        RebuildSparkline();
 
         OnPropertyChanged(nameof(BoardBeltText));
         OnPropertyChanged(nameof(BoardWifiText));

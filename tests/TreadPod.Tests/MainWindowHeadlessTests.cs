@@ -36,13 +36,14 @@ public sealed class MainWindowHeadlessTests
             Assert.Equal(SourceSettings.Default, vm.Source);
             var forgetCalls = 0;
             var logCalls = 0;
+            var statusJson = BoardClientTests.StatusJson;
             using var http = new HttpClient(new FakeBoardHandler(request =>
             {
                 Assert.Equal("192.168.0.64", request.RequestUri!.Host);
                 switch (request.RequestUri.PathAndQuery)
                 {
                     case "/status":
-                        return FakeBoardHandler.Ok(BoardClientTests.StatusJson);
+                        return FakeBoardHandler.Ok(statusJson);
                     case "/workouts":
                         return FakeBoardHandler.Ok($"[{BoardClientTests.WorkoutJson}]");
                     case "/log?lines=200":
@@ -89,8 +90,18 @@ public sealed class MainWindowHeadlessTests
                 ClickControl(window, window.FindControl<Button>("MenuButton")!);
                 await WaitForUiAsync(() => vm.CanForgetTreadmill);
                 Assert.False(window.FindControl<Border>("ToastBanner")!.IsVisible);
+                // A streaming board uses the same running view as the PC bridge.
+                Assert.True(window.FindControl<Border>("RunningHeroPanel")!.IsVisible);
+                Assert.False(window.FindControl<Border>("BoardStatusPanel")!.IsVisible);
+                Assert.Equal("0.5 km/h", vm.SpeedText);
+                Assert.Equal("—", window.FindControl<TextBlock>("PaceReadoutText")!.Text);
+                Assert.True(vm.ShowLowSpeedPaceNote);
+                SaveFrame(window, "05_board_running.png");
+
+                statusJson = BoardClientTests.StatusJson.Replace("\"streaming\"", "\"connected, belt idle\"").Replace("\"kmh\":0.5", "\"kmh\":0.0");
+                await WaitForUiAsync(() => window.FindControl<Border>("BoardStatusPanel")!.IsVisible);
                 Assert.False(window.FindControl<Border>("RunningHeroPanel")!.IsVisible);
-                Assert.Equal("0.5 km/h", window.FindControl<TextBlock>("BoardSpeedText")!.Text);
+                Assert.Equal("0.0 km/h", window.FindControl<TextBlock>("BoardSpeedText")!.Text);
                 Assert.Contains("82:20:00:28:45:ab", vm.BoardSavedTreadmillText);
                 Assert.Equal("subscribed", vm.WatchShortStatus);
                 SaveFrame(window, "06_board_status.png");

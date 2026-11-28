@@ -249,7 +249,7 @@
             <!-- Running Hero Block -->
             <Border Grid.Row="1"
                     x:Name="RunningHeroPanel"
-                    IsVisible="{Binding ShowPcRunning}"
+                    IsVisible="{Binding ShowRunningHero}"
                     VerticalAlignment="Stretch"
                     Background="#0AFFFFFF"
                     BorderBrush="#1AFFFFFF"
@@ -338,7 +338,7 @@
               </StackPanel>
             </Border>
 
-            <Border Grid.Row="1" x:Name="BoardStatusPanel" IsVisible="{Binding IsBoard}"
+            <Border Grid.Row="1" x:Name="BoardStatusPanel" IsVisible="{Binding ShowBoardDetails}"
                     Background="#0AFFFFFF" BorderBrush="#1AFFFFFF" BorderThickness="1"
                     CornerRadius="12" Padding="12,10">
               <ScrollViewer VerticalScrollBarVisibility="Auto">

@@ -255,7 +255,9 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
 
     public bool IsRunning => _currentPhase == BridgePhase.Running;
     public bool IsIdle => !IsRunning;
-    public bool ShowPcRunning => IsPcBridge && IsRunning;
+    // The running view is the same for both sources; the board's details show while the belt is idle.
+    public bool ShowRunningHero => IsRunning;
+    public bool ShowBoardDetails => IsBoard && !IsRunning;
     public bool ShowPcIdle => IsPcBridge && IsIdle;
 
     public bool IsToastVisible => IsBoard
@@ -525,7 +527,8 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
         {
             OnPropertyChanged(nameof(IsRunning));
             OnPropertyChanged(nameof(IsIdle));
-            OnPropertyChanged(nameof(ShowPcRunning));
+            OnPropertyChanged(nameof(ShowRunningHero));
+            OnPropertyChanged(nameof(ShowBoardDetails));
             OnPropertyChanged(nameof(ShowPcIdle));
             OnPropertyChanged(nameof(StatusDotBrush));
             StatusVisualChanged?.Invoke(_currentPhase);

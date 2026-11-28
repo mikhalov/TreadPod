@@ -63,7 +63,7 @@ public sealed partial class MainViewModel
     public bool ShowSourceError => _invalidBoardHost || _sourceSwitchFailed;
     public string SourceErrorText => _invalidBoardHost ? Text.BoardInvalidHost : Text.SourceSwitchFailed;
 
-    public string BoardBeltText => Format(Text.BoardBeltFormat, _lastBoardStatus?.BeltState switch
+    public string BoardBeltText => Format(Text.BoardBeltFormat, LiveBoardStatus?.BeltState switch
     {
         1 => Text.BoardBeltRunning,
         0 => Text.BoardBeltStopped,
@@ -71,9 +71,9 @@ public sealed partial class MainViewModel
         _ => Unknown
     });
 
-    public string BoardWifiText => Format(Text.BoardWifiFormat, NumberWithUnit(_lastBoardStatus?.WifiRssi, "0", Text.SignalUnit));
+    public string BoardWifiText => Format(Text.BoardWifiFormat, NumberWithUnit(LiveBoardStatus?.WifiRssi, "0", Text.SignalUnit));
     public string BoardTimeText => Format(Text.BoardTimeFormat,
-        _lastBoardStatus?.Time is { } time ? time.ToString("d MMM yyyy · HH:mm:ss zzz", Culture) : Unknown);
+        LiveBoardStatus?.Time is { } time ? time.ToString("d MMM yyyy · HH:mm:ss zzz", Culture) : Unknown);
     public string BoardWatchDisconnectsText => Format(Text.BoardWatchDisconnectsFormat,
         _lastBoardStatus?.WatchDisconnects?.ToString(Culture) ?? Unknown);
     public string BoardR2DropsText => Format(Text.BoardR2DropsFormat, _lastBoardStatus?.R2Drops?.ToString(Culture) ?? Unknown,
@@ -225,6 +225,9 @@ public sealed partial class MainViewModel
         OnPropertyChanged(nameof(SourceErrorText));
     }
 
+    // Live readings are blanked while the board is unreachable, so a stale speed never looks current.
+    private BoardStatus? LiveBoardStatus => _boardUnreachable ? null : _lastBoardStatus;
+
     public void ApplyBoardStatus(BoardStatus? status, bool unreachable)
     {
         if (_lastBoardStatus == status && _boardUnreachable == unreachable)
@@ -240,7 +243,8 @@ public sealed partial class MainViewModel
     private void RenderBoardStatus()
     {
         var previousPhase = _currentPhase;
-        var state = _lastBoardStatus?.R2State;
+        var live = LiveBoardStatus;
+        var state = live?.R2State;
         _currentPhase = _boardUnreachable ? BridgePhase.Error : state switch
         {
             "scanning/connecting" or "not found" => BridgePhase.ScanningR2,
@@ -260,7 +264,7 @@ public sealed partial class MainViewModel
             "released for KS Fit" => Text.R2Released,
             _ => state ?? Unknown
         };
-        var watch = _lastBoardStatus?.Watch;
+        var watch = live?.Watch;
         var subscribed = watch?.Subscribed ?? (watch?.SubscribedHandles is { } count ? count > 0 : (bool?)null);
         WatchShortStatus = subscribed switch
         {
@@ -269,9 +273,9 @@ public sealed partial class MainViewModel
             _ => Unknown
         };
         PipeLabel = _boardUnreachable ? Text.BoardOffline : _lastBoardStatus is null ? Text.BoardConnecting : Text.BoardOnline;
-        SpeedText = NumberWithUnit(_lastBoardStatus?.Kmh, "0.0", Text.SpeedUnit);
-        CadenceText = NumberWithUnit(_lastBoardStatus?.Spm, "0", Text.CadenceUnit);
-        StepsText = _lastBoardStatus?.Steps is { } steps ? FormatThousands(steps) : Unknown;
+        SpeedText = NumberWithUnit(_boardUnreachable ? 0 : _lastBoardStatus?.Kmh, "0.0", Text.SpeedUnit);
+        CadenceText = NumberWithUnit(_boardUnreachable ? 0 : _lastBoardStatus?.Spm, "0", Text.CadenceUnit);
+        StepsText = live?.Steps is { } steps ? FormatThousands(steps) : Unknown;
 
         OnPropertyChanged(nameof(BoardBeltText));
         OnPropertyChanged(nameof(BoardWifiText));

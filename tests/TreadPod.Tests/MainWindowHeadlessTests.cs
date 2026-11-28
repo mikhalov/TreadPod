@@ -9,6 +9,7 @@ using TreadPod.App.Localization;
 using TreadPod.App.Platform;
 using TreadPod.App.ViewModels;
 using TreadPod.App.Views;
+using TreadPod.Core.Board;
 using TreadPod.Core.Bridge;
 using Xunit;
 
@@ -126,6 +127,17 @@ public sealed class MainWindowHeadlessTests
                 await WaitForUiAsync(() => vm.HasLogs);
                 Assert.Equal("2026-11-28T20:14:50+02:00 R2 connected", Assert.Single(vm.LogEntries));
                 Assert.False(window.FindControl<Button>("OpenLogsFolderButton")!.IsVisible);
+
+                var running = new BoardStatus(1000, DateTimeOffset.Now, -50, new BoardWatch(true, 1), "streaming", 1,
+                    6.5, 80, 120, 1, 0, 1, 0, 0, null, null);
+                vm.ApplyBoardStatus(running, unreachable: false);
+                FlushUi();
+                Assert.StartsWith("6.5", vm.SpeedText);
+                vm.ApplyBoardStatus(running, unreachable: true);
+                FlushUi();
+                Assert.StartsWith("0.0", vm.SpeedText);
+                Assert.StartsWith("0", vm.CadenceText);
+                Assert.DoesNotContain("streaming", vm.TrayTooltip, StringComparison.OrdinalIgnoreCase);
 
                 vm.ApplyBoardStatus(null, unreachable: true);
                 FlushUi();

@@ -36,9 +36,13 @@ public sealed record SessionItemViewModel(
     string Title,
     string Subtitle,
     string DistanceText,
-    string AvgPaceText);
+    string RateText,
+    string? EndReason = null)
+{
+    public bool HasEndReason => EndReason is not null;
+}
 
-public sealed class MainViewModel : INotifyPropertyChanged
+public sealed partial class MainViewModel : INotifyPropertyChanged
 {
     private const double SparkWidth = 280.0;
     private const double SparkHeight = 40.0;
@@ -142,6 +146,22 @@ public sealed class MainViewModel : INotifyPropertyChanged
             IsExitConfirmOpen = false;
             HideRequested?.Invoke();
         });
+
+        SetPcBridgeCommand = new RelayCommand(() => SelectSource(SourceMode.PcBridge));
+        SetBoardCommand = new RelayCommand(() => SelectSource(SourceMode.Board));
+        SaveBoardHostCommand = new RelayCommand(SaveBoardHost);
+        RequestForgetTreadmillCommand = new RelayCommand(() =>
+        {
+            if (CanForgetTreadmill)
+            {
+                _forgetFailed = false;
+                IsForgetConfirmOpen = true;
+                OnPropertyChanged(nameof(ShowForgetError));
+            }
+        });
+        CancelForgetTreadmillCommand = new RelayCommand(() => IsForgetConfirmOpen = false);
+        ConfirmForgetTreadmillCommand = new RelayCommand(ConfirmForgetTreadmill);
+        ApplySourceSettings(settingsStore?.LoadSource() ?? SourceSettings.Default);
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -188,6 +208,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 _isLogCopied = false;
                 OnPropertyChanged(nameof(CopyLogButtonText));
                 OnPropertyChanged(nameof(IsStatusTab));
+                OnPropertyChanged(nameof(ShowStatusToast));
                 OnPropertyChanged(nameof(IsHistoryTab));
                 OnPropertyChanged(nameof(IsLogTab));
             }
@@ -234,18 +255,23 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     public bool IsRunning => _currentPhase == BridgePhase.Running;
     public bool IsIdle => !IsRunning;
+    public bool ShowPcRunning => IsPcBridge && IsRunning;
+    public bool ShowPcIdle => IsPcBridge && IsIdle;
 
-    public bool IsToastVisible =>
-        _currentPhase is BridgePhase.BluetoothOff or BridgePhase.Error ||
-        (_needsWatchRepairHint && !_hintDismissed);
+    public bool IsToastVisible => IsBoard
+        ? _boardUnreachable
+        : _currentPhase is BridgePhase.BluetoothOff or BridgePhase.Error ||
+          (_needsWatchRepairHint && !_hintDismissed);
 
-    public bool CanDismissToast => _currentPhase is not (BridgePhase.BluetoothOff or BridgePhase.Error);
+    public bool ShowStatusToast => IsToastVisible && (IsStatusTab || IsBoard);
 
-    public string ToastText => _currentPhase switch
-    {
-        BridgePhase.BluetoothOff or BridgePhase.Error => _errorMessage ?? Text.ToastBtOffFallback,
-        _ => Text.ToastRepairHint
-    };
+    public bool CanDismissToast => !IsBoard && _currentPhase is not (BridgePhase.BluetoothOff or BridgePhase.Error);
+
+    public string ToastText => IsBoard
+        ? Text.BoardUnreachable
+        : _currentPhase is BridgePhase.BluetoothOff or BridgePhase.Error
+            ? _errorMessage ?? Text.ToastBtOffFallback
+            : Text.ToastRepairHint;
 
     public IBrush ToastBackgroundBrush => CanDismissToast ? ToastInfoBg : ToastErrBg;
     public IBrush ToastBorderBrush => CanDismissToast ? ToastInfoBorder : ToastErrBorder;
@@ -363,7 +389,12 @@ public sealed class MainViewModel : INotifyPropertyChanged
         OnPropertyChanged(nameof(IsUkrainian));
         OnPropertyChanged(nameof(CopyLogButtonText));
 
-        if (_lastSnapshot is not null)
+        if (IsBoard)
+        {
+            RenderBoardStatus();
+            RenderBoardWorkouts();
+        }
+        else if (_lastSnapshot is not null)
         {
             RenderSnapshot(_lastSnapshot, seedSpeedHistory: null, recordHistory: false);
         }
@@ -372,7 +403,11 @@ public sealed class MainViewModel : INotifyPropertyChanged
             ApplyDefaultIdleStrings();
         }
 
-        SetSessions(_lastSessions);
+        if (IsPcBridge)
+        {
+            SetSessions(_lastSessions);
+        }
+        NotifySourceTextProperties();
         NotifyToastProperties();
         LanguageChanged?.Invoke(language);
     }
@@ -480,15 +515,22 @@ public sealed class MainViewModel : INotifyPropertyChanged
             RebuildSparkline();
         }
 
+        NotifyPhaseChanged(previousPhase);
+        NotifyToastProperties();
+    }
+
+    private void NotifyPhaseChanged(BridgePhase previousPhase)
+    {
         if (previousPhase != _currentPhase)
         {
             OnPropertyChanged(nameof(IsRunning));
             OnPropertyChanged(nameof(IsIdle));
+            OnPropertyChanged(nameof(ShowPcRunning));
+            OnPropertyChanged(nameof(ShowPcIdle));
             OnPropertyChanged(nameof(StatusDotBrush));
             StatusVisualChanged?.Invoke(_currentPhase);
         }
 
-        NotifyToastProperties();
     }
 
     public void SetSessions(IReadOnlyList<RunSessionRecord> records)
@@ -609,6 +651,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
     private void NotifyToastProperties()
     {
         OnPropertyChanged(nameof(IsToastVisible));
+        OnPropertyChanged(nameof(ShowStatusToast));
         OnPropertyChanged(nameof(CanDismissToast));
         OnPropertyChanged(nameof(ToastText));
         OnPropertyChanged(nameof(ToastBackgroundBrush));

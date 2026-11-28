@@ -78,6 +78,50 @@ public sealed class UiStrings
     public required string TrayExitLabel { get; init; }
     public required string TrayTooltip { get; init; }
 
+    public required string SourceLabel { get; init; }
+    public required string PcBridgeSource { get; init; }
+    public required string BoardSource { get; init; }
+    public required string BoardSourceFormat { get; init; }
+    public required string BoardHostLabel { get; init; }
+    public required string BoardApplyHost { get; init; }
+    public required string BoardInvalidHost { get; init; }
+    public required string SourceSwitchFailed { get; init; }
+    public required string BoardConnecting { get; init; }
+    public required string BoardOnline { get; init; }
+    public required string BoardOffline { get; init; }
+    public required string BoardUnreachable { get; init; }
+    public required string BoardWatchSubscribed { get; init; }
+    public required string BoardWatchNotSubscribed { get; init; }
+    public required string BoardR2NotFound { get; init; }
+    public required string BoardR2Streaming { get; init; }
+    public required string BoardBeltFormat { get; init; }
+    public required string BoardBeltRunning { get; init; }
+    public required string BoardBeltStopped { get; init; }
+    public required string BoardWifiFormat { get; init; }
+    public required string BoardTimeFormat { get; init; }
+    public required string BoardWatchDisconnectsFormat { get; init; }
+    public required string BoardR2DropsFormat { get; init; }
+    public required string BoardSavedTreadmillFormat { get; init; }
+    public required string BoardNoSavedTreadmill { get; init; }
+    public required string BoardForgetTreadmill { get; init; }
+    public required string BoardForgetting { get; init; }
+    public required string BoardForgetConfirmMessage { get; init; }
+    public required string BoardForgetFailed { get; init; }
+    public required string BoardExitConfirmMessage { get; init; }
+    public required string BoardHistoryEmpty { get; init; }
+    public required string BoardLogEmpty { get; init; }
+    public required string SpeedLabel { get; init; }
+    public required string SecondsUnit { get; init; }
+    public required string MetersUnit { get; init; }
+    public required string SignalUnit { get; init; }
+    public required string BoardWorkoutUptimeFormat { get; init; }
+    public required string BoardWorkoutStepsFormat { get; init; }
+    public required string BoardAverageFormat { get; init; }
+    public required string BoardReasonWatchLeft { get; init; }
+    public required string BoardReasonBeltIdle { get; init; }
+    public required string BoardReasonR2Drop { get; init; }
+    public required string BoardReasonStatusTimeout { get; init; }
+
     public required string ReasonWatchSaved { get; init; }
     public required string ReasonBeltIdle { get; init; }
     public required string ReasonR2Disconnected { get; init; }
@@ -91,6 +135,15 @@ public sealed class UiStrings
         "R2 disconnected" or "R2 відключилась" => ReasonR2Disconnected,
         "PC sleep" or "сон ПК" => ReasonPcSleep,
         "exit" or "вихід" => ReasonExit,
+        _ => reason
+    };
+
+    public string? LocalizeBoardEndReason(string? reason) => reason switch
+    {
+        "watch_left" => BoardReasonWatchLeft,
+        "belt_idle" => BoardReasonBeltIdle,
+        "r2_drop" => BoardReasonR2Drop,
+        "status_timeout" => BoardReasonStatusTimeout,
         _ => reason
     };
 
@@ -173,6 +226,50 @@ public sealed class UiStrings
         TrayOpenLabel = "Open TreadPod",
         TrayExitLabel = "Quit (resets BLE address)",
         TrayTooltip = "TreadPod — KingSmith R2 → COROS bridge",
+
+        SourceLabel = "Source",
+        PcBridgeSource = "PC bridge",
+        BoardSource = "Board",
+        BoardSourceFormat = "Board: {0}",
+        BoardHostLabel = "Board host",
+        BoardApplyHost = "Apply",
+        BoardInvalidHost = "Enter a hostname or IP address.",
+        SourceSwitchFailed = "Could not switch the data source.",
+        BoardConnecting = "connecting…",
+        BoardOnline = "online",
+        BoardOffline = "offline",
+        BoardUnreachable = "Board unreachable",
+        BoardWatchSubscribed = "subscribed",
+        BoardWatchNotSubscribed = "unsubscribed",
+        BoardR2NotFound = "not found",
+        BoardR2Streaming = "streaming",
+        BoardBeltFormat = "Belt state: {0}",
+        BoardBeltRunning = "1 (running)",
+        BoardBeltStopped = "0 (stopped)",
+        BoardWifiFormat = "Wi-Fi RSSI: {0}",
+        BoardTimeFormat = "Board time: {0}",
+        BoardWatchDisconnectsFormat = "Watch disconnects: {0}",
+        BoardR2DropsFormat = "R2 drops: {0} · Timeouts: {1}",
+        BoardSavedTreadmillFormat = "Saved treadmill: {0}",
+        BoardNoSavedTreadmill = "none",
+        BoardForgetTreadmill = "Forget treadmill",
+        BoardForgetting = "Forgetting…",
+        BoardForgetConfirmMessage = "Forget the saved treadmill? The board will search for a treadmill on its next connection attempt.",
+        BoardForgetFailed = "Could not forget the treadmill. Try again.",
+        BoardExitConfirmMessage = "Quit TreadPod?",
+        BoardHistoryEmpty = "No board workouts to show.",
+        BoardLogEmpty = "No board log entries to show.",
+        SpeedLabel = "Speed",
+        SecondsUnit = "s",
+        MetersUnit = "m",
+        SignalUnit = "dBm",
+        BoardWorkoutUptimeFormat = "Uptime {0:0.###} s",
+        BoardWorkoutStepsFormat = "{0} steps",
+        BoardAverageFormat = "Avg. {0}",
+        BoardReasonWatchLeft = "watch disconnected",
+        BoardReasonBeltIdle = "belt idle",
+        BoardReasonR2Drop = "R2 disconnected",
+        BoardReasonStatusTimeout = "R2 status timeout",
 
         ReasonWatchSaved = "watch saved",
         ReasonBeltIdle = "3 min idle",
@@ -258,6 +355,50 @@ public sealed class UiStrings
         TrayOpenLabel = "Відкрити TreadPod",
         TrayExitLabel = "Вийти (змінить BLE-адресу)",
         TrayTooltip = "TreadPod — міст KingSmith R2 → COROS",
+
+        SourceLabel = "Джерело",
+        PcBridgeSource = "Міст на ПК",
+        BoardSource = "Плата",
+        BoardSourceFormat = "Плата: {0}",
+        BoardHostLabel = "Адреса плати",
+        BoardApplyHost = "Зберегти",
+        BoardInvalidHost = "Вкажи ім’я хоста або IP-адресу.",
+        SourceSwitchFailed = "Не вдалося змінити джерело даних.",
+        BoardConnecting = "з’єднання…",
+        BoardOnline = "на зв’язку",
+        BoardOffline = "офлайн",
+        BoardUnreachable = "Плата недоступна",
+        BoardWatchSubscribed = "підписано",
+        BoardWatchNotSubscribed = "без підписки",
+        BoardR2NotFound = "не знайдено",
+        BoardR2Streaming = "передає дані",
+        BoardBeltFormat = "Стан полотна: {0}",
+        BoardBeltRunning = "1 (рухається)",
+        BoardBeltStopped = "0 (стоїть)",
+        BoardWifiFormat = "Сигнал Wi-Fi (RSSI): {0}",
+        BoardTimeFormat = "Час плати: {0}",
+        BoardWatchDisconnectsFormat = "Відключення годинника: {0}",
+        BoardR2DropsFormat = "Розриви R2: {0} · Тайм-аути: {1}",
+        BoardSavedTreadmillFormat = "Збережена доріжка: {0}",
+        BoardNoSavedTreadmill = "немає",
+        BoardForgetTreadmill = "Забути доріжку",
+        BoardForgetting = "Видалення…",
+        BoardForgetConfirmMessage = "Забути збережену доріжку? Під час наступної спроби підключення плата заново шукатиме доріжку.",
+        BoardForgetFailed = "Не вдалося забути доріжку. Спробуй ще раз.",
+        BoardExitConfirmMessage = "Вийти з TreadPod?",
+        BoardHistoryEmpty = "Історія тренувань плати порожня.",
+        BoardLogEmpty = "Лог плати порожній.",
+        SpeedLabel = "Швидкість",
+        SecondsUnit = "с",
+        MetersUnit = "м",
+        SignalUnit = "дБм",
+        BoardWorkoutUptimeFormat = "Час роботи {0:0.###} с",
+        BoardWorkoutStepsFormat = "{0} кроків",
+        BoardAverageFormat = "Сер. {0}",
+        BoardReasonWatchLeft = "годинник відключився",
+        BoardReasonBeltIdle = "простій полотна",
+        BoardReasonR2Drop = "доріжка відключилася",
+        BoardReasonStatusTimeout = "тайм-аут стану R2",
 
         ReasonWatchSaved = "годинник зберіг",
         ReasonBeltIdle = "простій 3 хв",

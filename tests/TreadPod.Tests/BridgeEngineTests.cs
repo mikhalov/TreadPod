@@ -126,6 +126,38 @@ public sealed class BridgeEngineTests
         }
     }
 
+    private sealed class PendingR2Factory : IR2ClientFactory
+    {
+        public TaskCompletionSource<IR2Client?> Result { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public CancellationToken Token { get; private set; }
+
+        public Task<IR2Client?> ScanAndConnectAsync(CancellationToken cancellationToken)
+        {
+            Token = cancellationToken;
+            return Result.Task;
+        }
+    }
+
+    [Fact]
+    public async Task DisposingBridgeWaitsForAndDisposesAConnectionReturnedAfterScanCancellation()
+    {
+        var rsc = new FakeRscServer { HasSubscribedClients = true };
+        var factory = new PendingR2Factory();
+        var engine = new BridgeEngine(rsc, factory, new InMemorySessionStore());
+        await engine.StartAsync();
+        await engine.TickAsync();
+        Assert.Equal(BridgePhase.ScanningR2, engine.CurrentSnapshot.Phase);
+
+        var stopped = engine.DisposeAsync().AsTask();
+        Assert.True(factory.Token.IsCancellationRequested);
+        Assert.False(stopped.IsCompleted);
+
+        var lateClient = new FakeR2Client();
+        factory.Result.SetResult(lateClient);
+        await stopped.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(lateClient.Disposed);
+    }
+
     [Fact]
     public async Task StartupHintClearsOnWatchSubscribe_AndConnectsR2()
     {

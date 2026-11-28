@@ -30,6 +30,32 @@ public partial class MainWindow : Window
             (DataContext as MainViewModel)?.CloseMenuCommand.Execute(null);
         };
 
+        ForgetTreadmillConfirmBox.PropertyChanged += (_, e) =>
+        {
+            if (e.Property == IsVisibleProperty)
+            {
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (ForgetTreadmillConfirmBox.IsVisible)
+                    {
+                        CancelForgetTreadmillButton.Focus();
+                    }
+                    else if (ForgetTreadmillButton.IsEffectivelyEnabled)
+                    {
+                        ForgetTreadmillButton.Focus();
+                    }
+                });
+            }
+        };
+        ForgetTreadmillConfirmBox.KeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Escape && DataContext is MainViewModel vm)
+            {
+                vm.CancelForgetTreadmillCommand.Execute(null);
+                e.Handled = true;
+            }
+        };
+
         Opened += (_, _) => KeepInsideScreen();
 
         SizeChanged += (_, e) =>

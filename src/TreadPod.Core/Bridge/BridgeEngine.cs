@@ -130,7 +130,8 @@ public sealed class BridgeEngine : IAsyncDisposable
 
     public async Task NotifySystemResumeAsync(CancellationToken cancellationToken = default)
     {
-        await ReleaseR2Async("PC sleep", markSessionBlocked: false, cancellationToken).ConfigureAwait(false);
+        await CancelOngoingScanAsync().ConfigureAwait(false);
+        await ReleaseR2Async("PC sleep", markSessionBlocked: false).ConfigureAwait(false);
 
         var result = _rscStarted
             ? await _rscServer.RestartAdvertisingAsync(cancellationToken).ConfigureAwait(false)
@@ -260,10 +261,10 @@ public sealed class BridgeEngine : IAsyncDisposable
 
         if (shouldReleaseForWatchLeft)
         {
-            CancelOngoingScan();
+            await CancelOngoingScanAsync().ConfigureAwait(false);
             if (activeClient != null)
             {
-                await ReleaseR2Async("watch saved", markSessionBlocked: false, cancellationToken).ConfigureAwait(false);
+                await ReleaseR2Async("watch saved", markSessionBlocked: false).ConfigureAwait(false);
             }
             else
             {
@@ -278,14 +279,14 @@ public sealed class BridgeEngine : IAsyncDisposable
         {
             if (shouldHarvestScan)
             {
-                await CompleteScanTaskAsync(cancellationToken).ConfigureAwait(false);
+                await CompleteScanTaskAsync().ConfigureAwait(false);
             }
             else if (shouldStartScan)
             {
                 StartScan(cancellationToken);
                 if (_scanTask is { IsCompleted: true })
                 {
-                    await CompleteScanTaskAsync(cancellationToken).ConfigureAwait(false);
+                    await CompleteScanTaskAsync().ConfigureAwait(false);
                 }
             }
 
@@ -339,22 +340,36 @@ public sealed class BridgeEngine : IAsyncDisposable
         }
     }
 
-    private void CancelOngoingScan()
+    private async Task CancelOngoingScanAsync()
     {
         CancellationTokenSource? cts;
+        Task<IR2Client?>? task;
         lock (_sync)
         {
             cts = _scanCts;
             _scanCts = null;
+            task = _scanTask;
             _scanTask = null;
         }
 
         try
         {
             cts?.Cancel();
+            if (task is not null && await task.ConfigureAwait(false) is { } client)
+            {
+                // A WinRT connect already in flight may return a client after cancellation.
+                await client.DisposeAsync().ConfigureAwait(false);
+            }
         }
-        catch (ObjectDisposedException)
+        catch (OperationCanceledException)
         {
+        }
+        catch (Exception ex)
+        {
+            lock (_sync)
+            {
+                AppendLogLocked($"R2 scan cleanup error: {ex.Message}");
+            }
         }
         finally
         {
@@ -362,13 +377,15 @@ public sealed class BridgeEngine : IAsyncDisposable
         }
     }
 
-    private async Task CompleteScanTaskAsync(CancellationToken cancellationToken)
+    private async Task CompleteScanTaskAsync()
     {
         Task<IR2Client?>? task;
         lock (_sync)
         {
             task = _scanTask;
             _scanTask = null;
+            _scanCts?.Dispose();
+            _scanCts = null;
         }
 
         if (task is null)
@@ -459,7 +476,7 @@ public sealed class BridgeEngine : IAsyncDisposable
 
         if (!client.IsConnected)
         {
-            await ReleaseR2Async("R2 disconnected", markSessionBlocked: false, cancellationToken).ConfigureAwait(false);
+            await ReleaseR2Async("R2 disconnected", markSessionBlocked: false).ConfigureAwait(false);
             return;
         }
 
@@ -473,7 +490,7 @@ public sealed class BridgeEngine : IAsyncDisposable
             {
                 AppendLogLocked($"R2 poll failed: {ex.Message}");
             }
-            await ReleaseR2Async("R2 disconnected", markSessionBlocked: false, cancellationToken).ConfigureAwait(false);
+            await ReleaseR2Async("R2 disconnected", markSessionBlocked: false).ConfigureAwait(false);
             return;
         }
 
@@ -502,7 +519,7 @@ public sealed class BridgeEngine : IAsyncDisposable
 
         if (shouldReleaseForIdle)
         {
-            await ReleaseR2Async("3 min idle", markSessionBlocked: true, cancellationToken).ConfigureAwait(false);
+            await ReleaseR2Async("3 min idle", markSessionBlocked: true).ConfigureAwait(false);
         }
     }
 
@@ -564,7 +581,7 @@ public sealed class BridgeEngine : IAsyncDisposable
         }
     }
 
-    private async Task ReleaseR2Async(string reason, bool markSessionBlocked, CancellationToken cancellationToken)
+    private async Task ReleaseR2Async(string reason, bool markSessionBlocked)
     {
         IR2Client? client;
         RunSessionRecord? sessionToSave = null;
@@ -641,7 +658,7 @@ public sealed class BridgeEngine : IAsyncDisposable
         {
             try
             {
-                await _sessionStore.AppendAsync(sessionToSave, cancellationToken).ConfigureAwait(false);
+                await _sessionStore.AppendAsync(sessionToSave, CancellationToken.None).ConfigureAwait(false);
                 SessionsChanged?.Invoke();
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -703,8 +720,14 @@ public sealed class BridgeEngine : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         _rscServer.DiagnosticMessage -= OnRscDiagnostic;
-        CancelOngoingScan();
-        await ReleaseR2Async("exit", markSessionBlocked: false, CancellationToken.None).ConfigureAwait(false);
-        await _rscServer.DisposeAsync().ConfigureAwait(false);
+        try
+        {
+            await CancelOngoingScanAsync().ConfigureAwait(false);
+            await ReleaseR2Async("exit", markSessionBlocked: false).ConfigureAwait(false);
+        }
+        finally
+        {
+            await _rscServer.DisposeAsync().ConfigureAwait(false);
+        }
     }
 }

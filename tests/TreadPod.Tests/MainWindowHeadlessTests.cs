@@ -1,3 +1,4 @@
+using System.Net;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Headless;
@@ -5,6 +6,7 @@ using Avalonia.Headless.XUnit;
 using Avalonia.Input;
 using Avalonia.Threading;
 using TreadPod.App.Localization;
+using TreadPod.App.Platform;
 using TreadPod.App.ViewModels;
 using TreadPod.App.Views;
 using TreadPod.Core.Bridge;
@@ -18,6 +20,139 @@ public sealed class MainWindowHeadlessTests
         Environment.GetEnvironmentVariable("TREADPOD_SCREENSHOT_DIR") is { Length: > 0 } dir
             ? dir
             : Path.Combine(Path.GetTempPath(), "TreadPod.TestScreenshots");
+
+    [AvaloniaFact]
+    public async Task BoardModeUsesTheExistingTabsAndConfirmsBeforeForgetting()
+    {
+        Directory.CreateDirectory(ScreenshotDir);
+        var settingsPath = Path.Combine(Path.GetTempPath(), $"TreadPod.SettingsTest.{Guid.NewGuid():N}.json");
+        File.WriteAllText(settingsPath, """{"Language":"en"}""");
+        try
+        {
+            var settings = new JsonAppSettingsStore(settingsPath);
+            var vm = new MainViewModel(settingsStore: settings);
+            Assert.Equal(AppLanguage.En, vm.Language);
+            Assert.Equal(SourceSettings.Default, vm.Source);
+            var forgetCalls = 0;
+            var logCalls = 0;
+            using var http = new HttpClient(new FakeBoardHandler(request =>
+            {
+                Assert.Equal("192.168.0.64", request.RequestUri!.Host);
+                switch (request.RequestUri.PathAndQuery)
+                {
+                    case "/status":
+                        return FakeBoardHandler.Ok(BoardClientTests.StatusJson);
+                    case "/workouts":
+                        return FakeBoardHandler.Ok($"[{BoardClientTests.WorkoutJson}]");
+                    case "/log?lines=200":
+                        logCalls++;
+                        return FakeBoardHandler.Ok("2026-11-28T20:14:50+02:00 R2 connected\n");
+                    case "/treadmill":
+                        return FakeBoardHandler.Ok(forgetCalls == 0
+                            ? """{"saved":"82:20:00:28:45:ab","name":"KS-SC-BLR2C"}"""
+                            : """{"saved":null,"name":"KS-SC-BLR2C"}""");
+                    case "/treadmill/forget":
+                        Assert.Equal(HttpMethod.Post, request.Method);
+                        forgetCalls++;
+                        return new HttpResponseMessage(HttpStatusCode.NoContent);
+                    default:
+                        throw new InvalidOperationException($"Unexpected request {request.RequestUri}");
+                }
+            }));
+            await using var sources = new AppSources(vm, () => throw new InvalidOperationException("BLE started"), new EmptySessions(), http);
+            vm.SourceChangeRequested += sources.SwitchAsync;
+            var window = new MainWindow { DataContext = vm, AllowProcessClose = true };
+            window.PropertyChanged += (_, e) =>
+            {
+                if (e.Property == Visual.IsVisibleProperty)
+                {
+                    sources.SetWindowVisible(window.IsVisible);
+                }
+            };
+
+            window.Show();
+            try
+            {
+                ClickControl(window, window.FindControl<Button>("MenuButton")!);
+                window.FindControl<TextBox>("BoardHostInput")!.Text = "192.168.0.64";
+                ClickControl(window, window.FindControl<Button>("BoardSourceButton")!);
+                await WaitForUiAsync(() => vm.IsBoard && settings.LoadSource().Mode == SourceMode.Board);
+                Assert.Equal("192.168.0.64", settings.LoadSource().BoardHost);
+                Assert.Equal("Board: 192.168.0.64", window.FindControl<TextBlock>("SourceIndicatorText")!.Text);
+
+                ClickControl(window, window.FindControl<Button>("LangUkButton")!);
+                Assert.Equal(AppLanguage.Uk, settings.LoadLanguage());
+                Assert.Equal(vm.Source, settings.LoadSource());
+                Assert.Equal("Плата: 192.168.0.64", window.FindControl<TextBlock>("SourceIndicatorText")!.Text);
+                ClickControl(window, window.FindControl<Button>("LangEnButton")!);
+                ClickControl(window, window.FindControl<Button>("MenuButton")!);
+                await WaitForUiAsync(() => vm.CanForgetTreadmill);
+                Assert.False(window.FindControl<Border>("ToastBanner")!.IsVisible);
+                Assert.False(window.FindControl<Border>("RunningHeroPanel")!.IsVisible);
+                Assert.Equal("0.5 km/h", window.FindControl<TextBlock>("BoardSpeedText")!.Text);
+                Assert.Contains("82:20:00:28:45:ab", vm.BoardSavedTreadmillText);
+                Assert.Equal("subscribed", vm.WatchShortStatus);
+                SaveFrame(window, "06_board_status.png");
+
+                var forget = window.FindControl<Button>("ForgetTreadmillButton")!;
+                var confirmation = window.FindControl<Grid>("ForgetTreadmillConfirmBox")!;
+                ClickControl(window, forget);
+                Assert.True(confirmation.IsVisible);
+                Assert.Equal(0, forgetCalls);
+                SaveFrame(window, "07_board_forget_confirm.png");
+                ClickControl(window, window.FindControl<Button>("CancelForgetTreadmillButton")!);
+                Assert.Equal(0, forgetCalls);
+                Assert.False(confirmation.IsVisible);
+                ClickControl(window, forget);
+                ClickControl(window, window.FindControl<Button>("ConfirmForgetTreadmillButton")!);
+                await WaitForUiAsync(() => forgetCalls == 1 && !vm.CanForgetTreadmill);
+                Assert.Equal("Saved treadmill: none", vm.BoardSavedTreadmillText);
+
+                ClickControl(window, window.FindControl<Button>("TabHistoryButton")!);
+                await WaitForUiAsync(() => vm.HasSessions);
+                var workout = Assert.Single(vm.Sessions);
+                Assert.Contains("20:14:56", workout.Title);
+                Assert.Equal("68.153 s · 94 steps", workout.Subtitle);
+                Assert.Equal("55.32 m", workout.DistanceText);
+                Assert.Equal("Avg. 2.92 km/h", workout.RateText);
+                Assert.Equal("watch disconnected", workout.EndReason);
+                SaveFrame(window, "08_board_history.png");
+
+                window.Hide();
+                vm.SelectLogTabCommand.Execute(null);
+                FlushUi();
+                Assert.Equal(0, logCalls);
+                window.Show();
+                await WaitForUiAsync(() => vm.HasLogs);
+                Assert.Equal("2026-11-28T20:14:50+02:00 R2 connected", Assert.Single(vm.LogEntries));
+                Assert.False(window.FindControl<Button>("OpenLogsFolderButton")!.IsVisible);
+
+                vm.ApplyBoardStatus(null, unreachable: true);
+                FlushUi();
+                Assert.True(window.FindControl<Border>("ToastBanner")!.IsVisible);
+                Assert.Equal("Board unreachable", window.FindControl<TextBlock>("ToastMessageText")!.Text);
+                Assert.Contains("Board unreachable", vm.TrayTooltip);
+            }
+            finally
+            {
+                window.Close();
+            }
+        }
+        finally
+        {
+            File.Delete(settingsPath);
+        }
+    }
+
+    private static async Task WaitForUiAsync(Func<bool> ready)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (!ready())
+        {
+            await Task.Delay(10, timeout.Token);
+        }
+        FlushUi();
+    }
 
     [AvaloniaFact]
     public void ClickThroughAllControls_AndCaptureRenderedScreenshots()

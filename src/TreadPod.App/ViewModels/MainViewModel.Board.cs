@@ -1,0 +1,374 @@
+using System.Globalization;
+using System.Windows.Input;
+using TreadPod.App.Platform;
+using TreadPod.Core.Board;
+using TreadPod.Core.Bridge;
+
+namespace TreadPod.App.ViewModels;
+
+public sealed partial class MainViewModel
+{
+    private const string Unknown = "—";
+
+    private SourceSettings _sourceSettings = SourceSettings.Default;
+    private string? _boardHostDraft = SourceSettings.Default.BoardHost;
+    private bool _isSourceChangePending;
+    private bool _invalidBoardHost;
+    private bool _sourceSwitchFailed;
+    private BoardStatus? _lastBoardStatus;
+    private BoardTreadmill? _boardTreadmill;
+    private IReadOnlyList<BoardWorkout> _boardWorkouts = [];
+    private bool _boardUnreachable;
+    private bool _isForgetConfirmOpen;
+    private bool _forgetPending;
+    private bool _forgetFailed;
+
+    public event Func<SourceSettings, Task>? SourceChangeRequested;
+    public event Action? ForgetTreadmillRequested;
+
+    public ICommand SetPcBridgeCommand { get; }
+    public ICommand SetBoardCommand { get; }
+    public ICommand SaveBoardHostCommand { get; }
+    public ICommand RequestForgetTreadmillCommand { get; }
+    public ICommand CancelForgetTreadmillCommand { get; }
+    public ICommand ConfirmForgetTreadmillCommand { get; }
+
+    public SourceSettings Source => _sourceSettings;
+    public bool IsBoard => Source.Mode == SourceMode.Board;
+    public bool IsPcBridge => !IsBoard;
+    public bool CanChangeSource => !_isSourceChangePending;
+    public string SourceIndicator => IsBoard ? Format(Text.BoardSourceFormat, Source.BoardHost) : Text.PcBridgeSource;
+    public string TrayTooltip => IsBoard
+        ? $"{SourceIndicator} · {(_boardUnreachable ? Text.BoardUnreachable : $"{PipeLabel} · R2 {R2ShortStatus} · COROS {WatchShortStatus}")}"
+        : Text.TrayTooltip;
+    public string TrayExitLabel => IsBoard ? Text.ExitMenuLabel : Text.TrayExitLabel;
+    public string ExitConfirmMessage => IsBoard ? Text.BoardExitConfirmMessage : Text.ExitConfirmMessage;
+    public string HistoryEmptyText => IsBoard ? Text.BoardHistoryEmpty : Text.HistoryEmpty;
+    public string LogEmptyText => IsBoard ? Text.BoardLogEmpty : Text.LogEmpty;
+
+    public string? BoardHostDraft
+    {
+        get => _boardHostDraft;
+        set
+        {
+            if (SetField(ref _boardHostDraft, value))
+            {
+                _invalidBoardHost = false;
+                _sourceSwitchFailed = false;
+                NotifySourceError();
+            }
+        }
+    }
+
+    public bool ShowSourceError => _invalidBoardHost || _sourceSwitchFailed;
+    public string SourceErrorText => _invalidBoardHost ? Text.BoardInvalidHost : Text.SourceSwitchFailed;
+
+    public string BoardBeltText => Format(Text.BoardBeltFormat, _lastBoardStatus?.BeltState switch
+    {
+        1 => Text.BoardBeltRunning,
+        0 => Text.BoardBeltStopped,
+        int state => state.ToString(CultureInfo.InvariantCulture),
+        _ => Unknown
+    });
+
+    public string BoardWifiText => Format(Text.BoardWifiFormat, NumberWithUnit(_lastBoardStatus?.WifiRssi, "0", Text.SignalUnit));
+    public string BoardTimeText => Format(Text.BoardTimeFormat,
+        _lastBoardStatus?.Time is { } time ? time.ToString("d MMM yyyy · HH:mm:ss zzz", Culture) : Unknown);
+    public string BoardWatchDisconnectsText => Format(Text.BoardWatchDisconnectsFormat,
+        _lastBoardStatus?.WatchDisconnects?.ToString(Culture) ?? Unknown);
+    public string BoardR2DropsText => Format(Text.BoardR2DropsFormat, _lastBoardStatus?.R2Drops?.ToString(Culture) ?? Unknown,
+        _lastBoardStatus?.R2StatusTimeouts?.ToString(Culture) ?? Unknown);
+    public string BoardSavedTreadmillText => Format(Text.BoardSavedTreadmillFormat, _boardTreadmill switch
+    {
+        null => Unknown,
+        { Saved: null or "" } => Text.BoardNoSavedTreadmill,
+        { Name: null or "" } => _boardTreadmill.Saved,
+        _ => $"{_boardTreadmill.Name} ({_boardTreadmill.Saved})"
+    });
+
+    public bool IsForgetConfirmOpen
+    {
+        get => _isForgetConfirmOpen;
+        private set => SetField(ref _isForgetConfirmOpen, value);
+    }
+
+    public bool CanForgetTreadmill => IsBoard && !_boardUnreachable && CanChangeSource && !_forgetPending &&
+        !string.IsNullOrWhiteSpace(_boardTreadmill?.Saved);
+    public string ForgetButtonText => _forgetPending ? Text.BoardForgetting : Text.BoardForgetTreadmill;
+    public bool ShowForgetError => _forgetFailed;
+
+    public void ApplySourceSettings(SourceSettings source)
+    {
+        var reset = source.Mode != Source.Mode || (IsBoard && source.BoardHost != Source.BoardHost);
+        _sourceSettings = source;
+        BoardHostDraft = source.BoardHost;
+        OnPropertyChanged(nameof(Source));
+        OnPropertyChanged(nameof(IsBoard));
+        OnPropertyChanged(nameof(IsPcBridge));
+        OnPropertyChanged(nameof(ShowPcRunning));
+        OnPropertyChanged(nameof(ShowPcIdle));
+        NotifySourceTextProperties();
+        if (!reset)
+        {
+            return;
+        }
+
+        _lastBoardStatus = null;
+        _boardTreadmill = null;
+        _boardWorkouts = [];
+        _boardUnreachable = false;
+        _forgetPending = false;
+        _forgetFailed = false;
+        IsForgetConfirmOpen = false;
+        _isLogCopied = false;
+        OnPropertyChanged(nameof(CopyLogButtonText));
+        OnPropertyChanged(nameof(ShowForgetError));
+        NotifyTreadmillProperties();
+        _lastSnapshot = null;
+        _lastSessions = [];
+        _speedHistory.Clear();
+        RebuildSparkline();
+        SetSessions([]);
+        SetLogs([]);
+
+        if (IsBoard)
+        {
+            RenderBoardStatus();
+        }
+        else
+        {
+            var previousPhase = _currentPhase;
+            _currentPhase = BridgePhase.WaitingForWatch;
+            _needsWatchRepairHint = true;
+            _hintDismissed = false;
+            ApplyDefaultIdleStrings();
+            PaceText = Unknown;
+            StepsText = "0";
+            TimeDistanceText = "00:00 · 0.00";
+            ShowLowSpeedPaceNote = false;
+            NotifyPhaseChanged(previousPhase);
+            NotifyToastProperties();
+        }
+    }
+
+    private void SelectSource(SourceMode mode)
+    {
+        if (mode == SourceMode.Board && !IsBoard)
+        {
+            SaveBoardHostFor(mode);
+        }
+        else
+        {
+            RequestSourceChange(Source with { Mode = mode });
+        }
+    }
+
+    private void SaveBoardHost() => SaveBoardHostFor(Source.Mode);
+
+    private void SaveBoardHostFor(SourceMode mode)
+    {
+        var source = new SourceSettings(mode, BoardHostDraft?.Trim() ?? string.Empty);
+        _invalidBoardHost = source.BoardAddress is null;
+        _sourceSwitchFailed = false;
+        NotifySourceError();
+        if (!_invalidBoardHost)
+        {
+            RequestSourceChange(source);
+        }
+    }
+
+    private async void RequestSourceChange(SourceSettings source)
+    {
+        if (!CanChangeSource || source == Source)
+        {
+            return;
+        }
+
+        _isSourceChangePending = true;
+        NotifySourcePending();
+        try
+        {
+            if (SourceChangeRequested is { } change)
+            {
+                await change(source);
+            }
+            else
+            {
+                ApplySourceSettings(source);
+            }
+            if (Source == source)
+            {
+                _settingsStore?.SaveSource(source);
+            }
+        }
+        catch
+        {
+            _sourceSwitchFailed = true;
+            NotifySourceError();
+        }
+        finally
+        {
+            _isSourceChangePending = false;
+            NotifySourcePending();
+        }
+    }
+
+    private void NotifySourcePending()
+    {
+        OnPropertyChanged(nameof(CanChangeSource));
+        OnPropertyChanged(nameof(CanForgetTreadmill));
+    }
+
+    private void NotifySourceError()
+    {
+        OnPropertyChanged(nameof(ShowSourceError));
+        OnPropertyChanged(nameof(SourceErrorText));
+    }
+
+    public void ApplyBoardStatus(BoardStatus? status, bool unreachable)
+    {
+        if (_lastBoardStatus == status && _boardUnreachable == unreachable)
+        {
+            return;
+        }
+
+        _lastBoardStatus = status;
+        _boardUnreachable = unreachable;
+        RenderBoardStatus();
+    }
+
+    private void RenderBoardStatus()
+    {
+        var previousPhase = _currentPhase;
+        var state = _lastBoardStatus?.R2State;
+        _currentPhase = _boardUnreachable ? BridgePhase.Error : state switch
+        {
+            "scanning/connecting" or "not found" => BridgePhase.ScanningR2,
+            "connected, belt idle" => BridgePhase.ConnectedIdle,
+            "streaming" => BridgePhase.Running,
+            "released for KS Fit" => BridgePhase.ReleasedForKsFit,
+            _ => BridgePhase.WaitingForWatch
+        };
+
+        R2ShortStatus = state switch
+        {
+            "idle" => Text.R2Idle,
+            "scanning/connecting" => Text.R2Scanning,
+            "not found" => Text.BoardR2NotFound,
+            "connected, belt idle" => Text.R2Connected,
+            "streaming" => Text.BoardR2Streaming,
+            "released for KS Fit" => Text.R2Released,
+            _ => state ?? Unknown
+        };
+        var watch = _lastBoardStatus?.Watch;
+        var subscribed = watch?.Subscribed ?? (watch?.SubscribedHandles is { } count ? count > 0 : (bool?)null);
+        WatchShortStatus = subscribed switch
+        {
+            true => Text.BoardWatchSubscribed,
+            false => Text.BoardWatchNotSubscribed,
+            _ => Unknown
+        };
+        PipeLabel = _boardUnreachable ? Text.BoardOffline : _lastBoardStatus is null ? Text.BoardConnecting : Text.BoardOnline;
+        SpeedText = NumberWithUnit(_lastBoardStatus?.Kmh, "0.0", Text.SpeedUnit);
+        CadenceText = NumberWithUnit(_lastBoardStatus?.Spm, "0", Text.CadenceUnit);
+        StepsText = _lastBoardStatus?.Steps is { } steps ? FormatThousands(steps) : Unknown;
+
+        OnPropertyChanged(nameof(BoardBeltText));
+        OnPropertyChanged(nameof(BoardWifiText));
+        OnPropertyChanged(nameof(BoardTimeText));
+        OnPropertyChanged(nameof(BoardWatchDisconnectsText));
+        OnPropertyChanged(nameof(BoardR2DropsText));
+        OnPropertyChanged(nameof(TrayTooltip));
+        OnPropertyChanged(nameof(CanForgetTreadmill));
+        NotifyPhaseChanged(previousPhase);
+        NotifyToastProperties();
+    }
+
+    public void ApplyBoardTreadmill(BoardTreadmill treadmill)
+    {
+        _boardTreadmill = treadmill;
+        NotifyTreadmillProperties();
+    }
+
+    private void ConfirmForgetTreadmill()
+    {
+        if (!IsForgetConfirmOpen || !CanForgetTreadmill || ForgetTreadmillRequested is not { } forget)
+        {
+            return;
+        }
+
+        _forgetPending = true;
+        IsForgetConfirmOpen = false;
+        NotifyTreadmillProperties();
+        forget();
+    }
+
+    public void CompleteForgetTreadmill(bool forgotten)
+    {
+        _forgetPending = false;
+        _forgetFailed = !forgotten;
+        if (forgotten)
+        {
+            _boardTreadmill = new BoardTreadmill(null, null);
+        }
+        NotifyTreadmillProperties();
+        OnPropertyChanged(nameof(ShowForgetError));
+    }
+
+    private void NotifyTreadmillProperties()
+    {
+        OnPropertyChanged(nameof(BoardSavedTreadmillText));
+        OnPropertyChanged(nameof(CanForgetTreadmill));
+        OnPropertyChanged(nameof(ForgetButtonText));
+    }
+
+    public void SetBoardWorkouts(IReadOnlyList<BoardWorkout> workouts)
+    {
+        if (!_boardWorkouts.SequenceEqual(workouts))
+        {
+            _boardWorkouts = workouts;
+            RenderBoardWorkouts();
+        }
+    }
+
+    private void RenderBoardWorkouts()
+    {
+        Sessions.Clear();
+        foreach (var workout in _boardWorkouts)
+        {
+            var title = workout.StartTime is { } start
+                ? start.ToString("d MMM · HH:mm:ss", Culture)
+                : workout.StartUptimeMs is { } uptime
+                    ? Format(Text.BoardWorkoutUptimeFormat, uptime / 1000.0)
+                    : Unknown;
+            var duration = NumberWithUnit(workout.RunningS, "0.###", Text.SecondsUnit);
+            var steps = Format(Text.BoardWorkoutStepsFormat, workout.Steps is { } count ? FormatThousands(count) : Unknown);
+            Sessions.Add(new SessionItemViewModel(
+                title,
+                $"{duration} · {steps}",
+                NumberWithUnit(workout.DistanceMIntegrated, "0.##", Text.MetersUnit),
+                Format(Text.BoardAverageFormat, NumberWithUnit(workout.AvgKmh, "0.##", Text.SpeedUnit)),
+                Text.LocalizeBoardEndReason(workout.EndReason) ?? Unknown));
+        }
+
+        OnPropertyChanged(nameof(HasSessions));
+        OnPropertyChanged(nameof(HasNoSessions));
+    }
+
+    private void NotifySourceTextProperties()
+    {
+        OnPropertyChanged(nameof(SourceIndicator));
+        OnPropertyChanged(nameof(TrayTooltip));
+        OnPropertyChanged(nameof(TrayExitLabel));
+        OnPropertyChanged(nameof(ExitConfirmMessage));
+        OnPropertyChanged(nameof(HistoryEmptyText));
+        OnPropertyChanged(nameof(LogEmptyText));
+        NotifySourceError();
+        NotifyTreadmillProperties();
+    }
+
+    private CultureInfo Culture => CultureInfo.GetCultureInfo(Text.DateCultureName);
+    private string Format(string format, params object?[] args) => string.Format(Culture, format, args);
+    private string NumberWithUnit(double? value, string format, string unit) =>
+        value is { } number ? $"{number.ToString(format, Culture)} {unit}" : Unknown;
+}

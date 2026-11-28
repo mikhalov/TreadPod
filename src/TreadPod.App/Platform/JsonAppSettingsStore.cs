@@ -4,10 +4,27 @@ using TreadPod.App.Localization;
 
 namespace TreadPod.App.Platform;
 
+public enum SourceMode
+{
+    PcBridge,
+    Board
+}
+
+public sealed record SourceSettings(SourceMode Mode, string BoardHost)
+{
+    public static SourceSettings Default { get; } = new(SourceMode.PcBridge, "treadpod.local");
+
+    public Uri? BoardAddress => Uri.CheckHostName(BoardHost) == UriHostNameType.Unknown
+        ? null
+        : new UriBuilder(Uri.UriSchemeHttp, BoardHost).Uri;
+}
+
 public interface IAppSettingsStore
 {
     AppLanguage? LoadLanguage();
     void SaveLanguage(AppLanguage language);
+    SourceSettings LoadSource();
+    void SaveSource(SourceSettings source);
 }
 
 public sealed class JsonAppSettingsStore : IAppSettingsStore
@@ -15,6 +32,8 @@ public sealed class JsonAppSettingsStore : IAppSettingsStore
     private sealed class AppSettingsModel
     {
         public string? Language { get; set; }
+        public string? Source { get; set; }
+        public string? BoardHost { get; set; }
     }
 
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -37,31 +56,53 @@ public sealed class JsonAppSettingsStore : IAppSettingsStore
             ? AppLanguage.Uk
             : AppLanguage.En;
 
-    public AppLanguage? LoadLanguage()
+    public AppLanguage? LoadLanguage() => Read().Language?.ToLowerInvariant() switch
+    {
+        "uk" => AppLanguage.Uk,
+        "en" => AppLanguage.En,
+        _ => null
+    };
+
+    public void SaveLanguage(AppLanguage language)
+    {
+        var model = Read();
+        model.Language = language == AppLanguage.Uk ? "uk" : "en";
+        Write(model);
+    }
+
+    public SourceSettings LoadSource()
+    {
+        var model = Read();
+        var mode = string.Equals(model.Source, "board", StringComparison.OrdinalIgnoreCase)
+            ? SourceMode.Board
+            : SourceMode.PcBridge;
+        var source = new SourceSettings(mode, model.BoardHost?.Trim() ?? SourceSettings.Default.BoardHost);
+        return source.BoardAddress is null ? source with { BoardHost = SourceSettings.Default.BoardHost } : source;
+    }
+
+    public void SaveSource(SourceSettings source)
+    {
+        var model = Read();
+        model.Source = source.Mode == SourceMode.Board ? "board" : "pc-bridge";
+        model.BoardHost = source.BoardHost;
+        Write(model);
+    }
+
+    private AppSettingsModel Read()
     {
         try
         {
-            if (!File.Exists(_filePath))
-            {
-                return null;
-            }
-
-            var json = File.ReadAllText(_filePath);
-            var model = JsonSerializer.Deserialize<AppSettingsModel>(json, JsonOptions);
-            return model?.Language?.ToLowerInvariant() switch
-            {
-                "uk" => AppLanguage.Uk,
-                "en" => AppLanguage.En,
-                _ => null
-            };
+            return File.Exists(_filePath)
+                ? JsonSerializer.Deserialize<AppSettingsModel>(File.ReadAllText(_filePath), JsonOptions) ?? new()
+                : new();
         }
         catch
         {
-            return null;
+            return new();
         }
     }
 
-    public void SaveLanguage(AppLanguage language)
+    private void Write(AppSettingsModel model)
     {
         try
         {
@@ -71,11 +112,9 @@ public sealed class JsonAppSettingsStore : IAppSettingsStore
                 Directory.CreateDirectory(dir);
             }
 
-            var model = new AppSettingsModel
-            {
-                Language = language == AppLanguage.Uk ? "uk" : "en"
-            };
-            File.WriteAllText(_filePath, JsonSerializer.Serialize(model, JsonOptions));
+            var pendingPath = _filePath + ".tmp";
+            File.WriteAllText(pendingPath, JsonSerializer.Serialize(model, JsonOptions));
+            File.Move(pendingPath, _filePath, overwrite: true);
         }
         catch
         {

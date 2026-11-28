@@ -15,11 +15,11 @@ namespace TreadPod.App;
 
 public sealed class App : Application
 {
-    private BridgeEngine? _engine;
+    private AppSources? _sources;
+    private HttpClient? _boardHttp;
     private FileLogSink? _fileLogSink;
     private PowerResumeMonitor? _powerMonitor;
-    private CancellationTokenSource? _loopCts;
-    private Task? _loopTask;
+    private bool _shuttingDown;
     private TrayIcon? _trayIcon;
     private NativeMenuItem? _trayToggleItem;
     private NativeMenuItem? _trayExitItem;
@@ -62,16 +62,34 @@ public sealed class App : Application
             var settingsStore = new JsonAppSettingsStore();
             var initialLanguage = settingsStore.LoadLanguage() ?? JsonAppSettingsStore.DetectDefaultLanguage();
             var sessionStore = new JsonSessionStore();
-            var rscServer = new WinRtRscPeripheralServer();
-            var r2Factory = new WinRtR2ClientFactory();
-
-            _engine = new BridgeEngine(rscServer, r2Factory, sessionStore);
             _viewModel = new MainViewModel(autostart, settingsStore, initialLanguage);
             _mainWindow = new MainWindow { DataContext = _viewModel };
+            _boardHttp = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false });
+            _sources = new AppSources(
+                _viewModel,
+                () => new BridgeEngine(new WinRtRscPeripheralServer(), new WinRtR2ClientFactory(), sessionStore),
+                sessionStore,
+                _boardHttp,
+                line => _fileLogSink?.Write(line));
 
+            _viewModel.SourceChangeRequested += _sources.SwitchAsync;
+            _mainWindow.PropertyChanged += (_, e) =>
+            {
+                if (e.Property == Visual.IsVisibleProperty)
+                {
+                    _sources.SetWindowVisible(_mainWindow.IsVisible);
+                }
+            };
             _viewModel.HideRequested += () => _mainWindow?.Hide();
             _viewModel.ExitRequested += () => _ = ShutdownGracefullyAsync();
-            _viewModel.LanguageChanged += lang => Dispatcher.UIThread.Post(() => ApplyTrayLanguage(lang));
+            _viewModel.LanguageChanged += lang => ApplyTrayLanguage(lang);
+            _viewModel.PropertyChanged += (_, e) =>
+            {
+                if (e.PropertyName is nameof(MainViewModel.TrayTooltip) or nameof(MainViewModel.TrayExitLabel))
+                {
+                    ApplyTraySource();
+                }
+            };
             _viewModel.CopyLogsRequested += text =>
             {
                 if (_mainWindow?.Clipboard is { } clipboard)
@@ -82,43 +100,17 @@ public sealed class App : Application
             _viewModel.OpenLogsFolderRequested += OpenLogsFolder;
             _viewModel.StatusVisualChanged += phase =>
             {
-                Dispatcher.UIThread.Post(() =>
+                if (_trayIcon is not null)
                 {
-                    if (_trayIcon is not null)
-                    {
-                        _trayIcon.Icon = TrayIconBitmapFactory.Create(phase);
-                    }
-                });
-            };
-
-            _engine.SnapshotChanged += snapshot =>
-            {
-                Dispatcher.UIThread.Post(() => _viewModel?.ApplySnapshot(snapshot));
-            };
-            _engine.LogAdded += line =>
-            {
-                _fileLogSink?.Write(line);
-                Dispatcher.UIThread.Post(() => _viewModel?.AddLog(line));
-            };
-            _engine.SessionsChanged += () =>
-            {
-                _ = LoadSessionsIntoViewModelAsync(sessionStore);
+                    _trayIcon.Icon = TrayIconBitmapFactory.Create(phase);
+                }
             };
 
             SetupTrayIcon(initialLanguage);
-            _powerMonitor = new PowerResumeMonitor(() =>
-            {
-                if (_engine is not null && _loopCts is not null && !_loopCts.IsCancellationRequested)
-                {
-                    _ = _engine.NotifySystemResumeAsync(_loopCts.Token);
-                }
-            });
+            ApplyTraySource();
+            _powerMonitor = new PowerResumeMonitor(() => Dispatcher.UIThread.Post(_sources.RequestResume));
+            Dispatcher.UIThread.Post(() => _ = StartInitialSourceAsync());
 
-            _loopCts = new CancellationTokenSource();
-            _ = LoadSessionsIntoViewModelAsync(sessionStore);
-            _loopTask = RunBridgeLoopAsync(_loopCts.Token);
-
-            // Show briefly positioned above tray on first launch so user sees the new BLE sensor prompt.
             ShowPopover();
         }
 
@@ -156,14 +148,24 @@ public sealed class App : Application
             _trayToggleItem.Header = strings.TrayOpenLabel;
         }
 
-        if (_trayExitItem is not null)
+        ApplyTraySource();
+    }
+
+    private void ApplyTraySource()
+    {
+        if (_viewModel is not { } vm)
         {
-            _trayExitItem.Header = strings.TrayExitLabel;
+            return;
         }
 
-        if (_trayIcon is not null)
+        if (_trayExitItem is not null && !Equals(_trayExitItem.Header, vm.TrayExitLabel))
         {
-            _trayIcon.ToolTipText = strings.TrayTooltip;
+            _trayExitItem.Header = vm.TrayExitLabel;
+        }
+
+        if (_trayIcon is not null && _trayIcon.ToolTipText != vm.TrayTooltip)
+        {
+            _trayIcon.ToolTipText = vm.TrayTooltip;
         }
     }
 
@@ -196,43 +198,18 @@ public sealed class App : Application
         _mainWindow.Activate();
     }
 
-    private async Task LoadSessionsIntoViewModelAsync(ISessionStore store)
+    private async Task StartInitialSourceAsync()
     {
         try
         {
-            var items = await store.LoadAsync(CancellationToken.None).ConfigureAwait(false);
-            Dispatcher.UIThread.Post(() => _viewModel?.SetSessions(items));
-        }
-        catch
-        {
-            // Ignore transient read issues.
-        }
-    }
-
-    private async Task RunBridgeLoopAsync(CancellationToken cancellationToken)
-    {
-        if (_engine is null)
-        {
-            return;
-        }
-
-        try
-        {
-            await _engine.StartAsync(cancellationToken).ConfigureAwait(false);
-
-            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
-            while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
+            if (_sources is not null && _viewModel is not null)
             {
-                await _engine.TickAsync(cancellationToken).ConfigureAwait(false);
+                await _sources.SwitchAsync(_viewModel.Source);
             }
-        }
-        catch (OperationCanceledException)
-        {
         }
         catch (Exception ex)
         {
-            _fileLogSink?.WriteSystem($"Loop error: {ex.Message}");
-            Dispatcher.UIThread.Post(() => _viewModel?.AddLog($"Loop error: {ex.Message}"));
+            _fileLogSink?.WriteSystem($"Source startup error: {ex.Message}");
         }
     }
 
@@ -259,18 +236,18 @@ public sealed class App : Application
 
     private async Task ShutdownGracefullyAsync()
     {
+        if (_shuttingDown)
+        {
+            return;
+        }
+
+        _shuttingDown = true;
         try
         {
             _powerMonitor?.Dispose();
-            _loopCts?.Cancel();
-            if (_loopTask is not null)
+            if (_sources is not null)
             {
-                await _loopTask.ConfigureAwait(false);
-            }
-
-            if (_engine is not null)
-            {
-                await _engine.DisposeAsync().ConfigureAwait(false);
+                await _sources.DisposeAsync();
             }
         }
         catch
@@ -279,6 +256,7 @@ public sealed class App : Application
         }
         finally
         {
+            _boardHttp?.Dispose();
             _fileLogSink?.WriteSystem("--- TreadPod exiting ---");
             _fileLogSink?.Dispose();
             _fileLogSink = null;

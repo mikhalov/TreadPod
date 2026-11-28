@@ -21,6 +21,7 @@ public sealed class WinRtR2ClientFactory : IR2ClientFactory
         }
 
         var (address, name) = found.Value;
+        cancellationToken.ThrowIfCancellationRequested();
         var device = await BluetoothLEDevice.FromBluetoothAddressAsync(address);
         if (device is null)
         {
@@ -30,6 +31,7 @@ public sealed class WinRtR2ClientFactory : IR2ClientFactory
         GattDeviceService? service = null;
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var servicesRes = await device.GetGattServicesForUuidAsync(R2Protocol.ServiceUuid, BluetoothCacheMode.Uncached);
             if (servicesRes.Status != GattCommunicationStatus.Success || servicesRes.Services.Count == 0)
             {
@@ -38,7 +40,9 @@ public sealed class WinRtR2ClientFactory : IR2ClientFactory
             }
 
             service = servicesRes.Services[0];
+            cancellationToken.ThrowIfCancellationRequested();
             var notifyRes = await service.GetCharacteristicsForUuidAsync(R2Protocol.NotifyUuid, BluetoothCacheMode.Uncached);
+            cancellationToken.ThrowIfCancellationRequested();
             var writeRes = await service.GetCharacteristicsForUuidAsync(R2Protocol.WriteUuid, BluetoothCacheMode.Uncached);
 
             if (notifyRes.Status != GattCommunicationStatus.Success || notifyRes.Characteristics.Count == 0 ||
@@ -51,18 +55,18 @@ public sealed class WinRtR2ClientFactory : IR2ClientFactory
 
             var notifyChar = notifyRes.Characteristics[0];
             var writeChar = writeRes.Characteristics[0];
-            var client = new WinRtR2Client(device, service, notifyChar, writeChar, string.IsNullOrWhiteSpace(name) ? device.Name : name);
-
+            cancellationToken.ThrowIfCancellationRequested();
             var cccdStatus = await notifyChar.WriteClientCharacteristicConfigurationDescriptorAsync(
                 GattClientCharacteristicConfigurationDescriptorValue.Notify);
 
             if (cccdStatus != GattCommunicationStatus.Success)
             {
-                await client.DisposeAsync().ConfigureAwait(false);
+                service.Dispose();
+                device.Dispose();
                 return null;
             }
 
-            return client;
+            return new WinRtR2Client(device, service, notifyChar, writeChar, string.IsNullOrWhiteSpace(name) ? device.Name : name);
         }
         catch
         {
@@ -74,6 +78,7 @@ public sealed class WinRtR2ClientFactory : IR2ClientFactory
 
     private static async Task<(ulong Address, string Name)?> FindKingSmithDeviceAsync(TimeSpan timeout, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var tcs = new TaskCompletionSource<(ulong Address, string Name)?>(TaskCreationOptions.RunContinuationsAsynchronously);
         var watcher = new BluetoothLEAdvertisementWatcher
         {
@@ -108,6 +113,7 @@ public sealed class WinRtR2ClientFactory : IR2ClientFactory
 
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             watcher.Start();
             return await tcs.Task.ConfigureAwait(false);
         }

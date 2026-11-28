@@ -1,0 +1,86 @@
+using System.Text.Json;
+
+namespace TreadPod.Core.Board;
+
+public sealed class BoardClient(HttpClient http, Uri address)
+{
+    private const int UnreachableThreshold = 5;
+    private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(3);
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower
+    };
+
+    private int _statusFailures;
+
+    public BoardStatus? LastStatus { get; private set; }
+    public bool IsUnreachable => _statusFailures >= UnreachableThreshold;
+
+    public async Task<bool> PollStatusAsync(CancellationToken cancellationToken = default)
+    {
+        var status = await GetJsonAsync<BoardStatus>("/status", cancellationToken).ConfigureAwait(false);
+        if (status is null)
+        {
+            _statusFailures = Math.Min(_statusFailures + 1, UnreachableThreshold);
+            return false;
+        }
+
+        LastStatus = status;
+        _statusFailures = 0;
+        return true;
+    }
+
+    public async Task<IReadOnlyList<BoardWorkout>?> GetWorkoutsAsync(CancellationToken cancellationToken = default)
+    {
+        var workouts = await GetJsonAsync<BoardWorkout?[]>("/workouts", cancellationToken).ConfigureAwait(false);
+        // The firmware sends newest first, including workouts recorded without a wall clock.
+        return workouts?.OfType<BoardWorkout>().ToArray();
+    }
+
+    public Task<BoardTreadmill?> GetTreadmillAsync(CancellationToken cancellationToken = default) =>
+        GetJsonAsync<BoardTreadmill>("/treadmill", cancellationToken);
+
+    public async Task<string[]?> GetLogAsync(CancellationToken cancellationToken = default)
+    {
+        var body = await SendAsync(HttpMethod.Get, "/log?lines=200", cancellationToken).ConfigureAwait(false);
+        return body?.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    }
+
+    public async Task<bool> ForgetTreadmillAsync(CancellationToken cancellationToken = default) =>
+        await SendAsync(HttpMethod.Post, "/treadmill/forget", cancellationToken).ConfigureAwait(false) is not null;
+
+    private async Task<T?> GetJsonAsync<T>(string path, CancellationToken cancellationToken) where T : class
+    {
+        var body = await SendAsync(HttpMethod.Get, path, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return body is null ? null : JsonSerializer.Deserialize<T>(body, JsonOptions);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private async Task<string?> SendAsync(HttpMethod method, string path, CancellationToken cancellationToken)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(RequestTimeout);
+        using var request = new HttpRequestMessage(method, new Uri(address, path));
+        try
+        {
+            using var response = await http.SendAsync(request, timeout.Token).ConfigureAwait(false);
+            return response.IsSuccessStatusCode
+                ? await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false)
+                : null;
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return null;
+        }
+        catch (HttpRequestException)
+        {
+            return null;
+        }
+    }
+}

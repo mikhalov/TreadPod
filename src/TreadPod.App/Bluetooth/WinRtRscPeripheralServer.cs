@@ -134,6 +134,7 @@ public sealed class WinRtRscPeripheralServer : IRscPeripheralServer
         provider.AdvertisementStatusChanged += OnInitStatusChanged;
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             provider.StartAdvertising(adv);
             if (provider.AdvertisementStatus is GattServiceProviderAdvertisementStatus.Started
                 or GattServiceProviderAdvertisementStatus.StartedWithoutAllAdvertisementData)
@@ -142,6 +143,7 @@ public sealed class WinRtRscPeripheralServer : IRscPeripheralServer
             }
 
             await Task.WhenAny(startedTcs.Task, Task.Delay(3000, cancellationToken)).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
         }
         finally
         {
@@ -230,11 +232,7 @@ public sealed class WinRtRscPeripheralServer : IRscPeripheralServer
             try
             {
                 provider.AdvertisementStatusChanged -= OnAdvertisementStatusChanged;
-                if (provider.AdvertisementStatus is GattServiceProviderAdvertisementStatus.Started
-                    or GattServiceProviderAdvertisementStatus.StartedWithoutAllAdvertisementData)
-                {
-                    provider.StopAdvertising();
-                }
+                provider.StopAdvertising();
             }
             catch
             {

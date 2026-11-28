@@ -16,10 +16,7 @@ public sealed class JsonSessionStore : ISessionStore
 
     public JsonSessionStore(string? filePath = null)
     {
-        _filePath = filePath ?? Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "TreadPod",
-            "sessions.json");
+        _filePath = filePath ?? AppPaths.SessionsFile;
     }
 
     public async Task<IReadOnlyList<RunSessionRecord>> LoadAsync(CancellationToken cancellationToken)

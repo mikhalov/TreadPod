@@ -45,10 +45,7 @@ public sealed class JsonAppSettingsStore : IAppSettingsStore
 
     public JsonAppSettingsStore(string? filePath = null)
     {
-        _filePath = filePath ?? Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "TreadPod",
-            "settings.json");
+        _filePath = filePath ?? AppPaths.SettingsFile;
     }
 
     public static AppLanguage DetectDefaultLanguage() =>

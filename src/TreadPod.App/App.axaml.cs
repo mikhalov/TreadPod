@@ -39,6 +39,7 @@ public sealed class App : Application
             _desktop = desktop;
             desktop.ShutdownMode = ShutdownMode.OnExplicitShutdown;
 
+            AppPaths.MigrateLegacyData();
             try
             {
                 _fileLogSink = new FileLogSink();
@@ -217,10 +218,7 @@ public sealed class App : Application
     {
         try
         {
-            var dir = _fileLogSink?.LogDirectory ?? Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "TreadPod",
-                "logs");
+            var dir = _fileLogSink?.LogDirectory ?? AppPaths.LogsDir;
             Directory.CreateDirectory(dir);
             Process.Start(new ProcessStartInfo
             {

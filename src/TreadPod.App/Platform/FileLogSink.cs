@@ -11,10 +11,7 @@ public sealed class FileLogSink : IDisposable
 
     public FileLogSink(string? logDirectory = null)
     {
-        LogDirectory = logDirectory ?? Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "TreadPod",
-            "logs");
+        LogDirectory = logDirectory ?? AppPaths.LogsDir;
 
         Directory.CreateDirectory(LogDirectory);
 

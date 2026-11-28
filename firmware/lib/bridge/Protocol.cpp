@@ -1,6 +1,7 @@
 #include "Protocol.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <limits>
 
@@ -28,7 +29,14 @@ std::optional<R2Status> parseStatus(const uint8_t* packet, std::size_t size) {
 }
 
 bool isKingSmithName(std::string_view name) {
-    return name.size() >= 2 && (name[0] == 'K' || name[0] == 'k') && (name[1] == 'S' || name[1] == 's');
+    // "KS-SC-*" is the treadmill (KS-SC-BLR2C). A bare "KS" prefix also matched its remote (KS-REMOTE-01).
+    // ponytail: R2 naming only; other KingSmith treadmills need their prefix added here.
+    constexpr std::string_view kPrefix = "KS-SC-";
+    if (name.size() < kPrefix.size()) return false;
+    for (std::size_t i = 0; i < kPrefix.size(); ++i) {
+        if (std::toupper(static_cast<unsigned char>(name[i])) != kPrefix[i]) return false;
+    }
+    return true;
 }
 
 bool isKnownBeltState(uint8_t state) {

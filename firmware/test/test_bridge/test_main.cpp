@@ -58,7 +58,9 @@ void rejects_invalid_r2_status() {
 
 void matches_king_smith_prefix_and_read_only_packets() {
     TEST_ASSERT_TRUE(isKingSmithName("KS-SC-BLR2C"));
-    TEST_ASSERT_TRUE(isKingSmithName("ks-R2"));
+    TEST_ASSERT_TRUE(isKingSmithName("ks-sc-blr2c"));
+    TEST_ASSERT_FALSE(isKingSmithName("KS-REMOTE-01"));  // the treadmill's remote, seen 2026-11-28
+    TEST_ASSERT_FALSE(isKingSmithName("ks-R2"));
     TEST_ASSERT_FALSE(isKingSmithName(""));
     TEST_ASSERT_FALSE(isKingSmithName("K"));
     TEST_ASSERT_FALSE(isKingSmithName("R2-KS"));

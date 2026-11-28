@@ -94,7 +94,7 @@ public sealed class MainWindowHeadlessTests
                 Assert.True(window.FindControl<Border>("RunningHeroPanel")!.IsVisible);
                 Assert.False(window.FindControl<Border>("BoardStatusPanel")!.IsVisible);
                 Assert.Equal("0.5 km/h", vm.SpeedText);
-                Assert.Equal("—", window.FindControl<TextBlock>("PaceReadoutText")!.Text);
+                Assert.Equal("0.5 km/h", window.FindControl<TextBlock>("PaceReadoutText")!.Text);
                 Assert.True(vm.ShowLowSpeedPaceNote);
                 SaveFrame(window, "05_board_running.png");
 
@@ -144,6 +144,15 @@ public sealed class MainWindowHeadlessTests
                 vm.ApplyBoardStatus(running, unreachable: false);
                 FlushUi();
                 Assert.StartsWith("6.5", vm.SpeedText);
+                Assert.Equal("Current pace", vm.HeroLabel);
+                Assert.Equal("9:14 /km", vm.PaceText);
+                // Ten minutes of 1 s samples stay on the chart, averaged down to 120 points.
+                for (var i = 0; i < 600; i++)
+                {
+                    vm.ApplyBoardStatus(running with { UptimeMs = 2000 + i * 1000, Kmh = i < 300 ? 4.0 : 6.0 }, unreachable: false);
+                }
+                Assert.Equal(120, vm.SparklinePoints.Count);
+                Assert.True(vm.SparklinePoints[0].Y > vm.SparklinePoints[^1].Y);
                 vm.ApplyBoardStatus(running, unreachable: true);
                 FlushUi();
                 Assert.StartsWith("0.0", vm.SpeedText);

@@ -46,7 +46,9 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
 {
     private const double SparkWidth = 280.0;
     private const double SparkHeight = 40.0;
-    private const int MaxSparkPoints = 20;
+    // About an hour of 1 s samples; the chart averages them down to SparkBuckets points.
+    private const int MaxSparkPoints = 3600;
+    private const int SparkBuckets = 120;
 
     private static readonly IBrush DotEmerald = new SolidColorBrush(Color.Parse("#10B981"));
     private static readonly IBrush DotAmber = new SolidColorBrush(Color.Parse("#F59E0B"));
@@ -315,8 +317,21 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
     public bool ShowLowSpeedPaceNote
     {
         get => _showLowSpeedPaceNote;
-        private set => SetField(ref _showLowSpeedPaceNote, value);
+        private set
+        {
+            if (SetField(ref _showLowSpeedPaceNote, value))
+            {
+                OnPropertyChanged(nameof(HeroLabel));
+            }
+        }
     }
+
+    // Below 2.5 km/h the watch shows no pace, but the app can still show the speed itself.
+    public string HeroLabel => ShowLowSpeedPaceNote ? Text.SpeedLabel : Text.CurrentPaceLabel;
+
+    private string HeroReadout(double kmh) => kmh < 2.5
+        ? string.Create(CultureInfo.InvariantCulture, $"{kmh:0.0} {Text.SpeedUnit}")
+        : RscProtocol.FormatPace(kmh, Text.PaceUnit);
 
     public string SpeedText
     {
@@ -387,6 +402,7 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
 
         OnPropertyChanged(nameof(Language));
         OnPropertyChanged(nameof(Text));
+        OnPropertyChanged(nameof(HeroLabel));
         OnPropertyChanged(nameof(IsEnglish));
         OnPropertyChanged(nameof(IsUkrainian));
         OnPropertyChanged(nameof(CopyLogButtonText));
@@ -480,7 +496,7 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
         };
 
         PaceText = snapshot.Phase == BridgePhase.Running
-            ? RscProtocol.FormatPace(snapshot.SpeedKmh, Text.PaceUnit)
+            ? HeroReadout(snapshot.SpeedKmh)
             : "—";
         ShowLowSpeedPaceNote = snapshot.Phase == BridgePhase.Running && snapshot.SpeedKmh < 2.5;
         SpeedText = string.Create(CultureInfo.InvariantCulture, $"{snapshot.SpeedKmh:0.0} {Text.SpeedUnit}");
@@ -633,11 +649,12 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
         const double padY = 4.0;
         var span = max - min;
 
-        var line = new List<Point>(_speedHistory.Count);
-        for (var i = 0; i < _speedHistory.Count; i++)
+        var points = Downsample(_speedHistory, SparkBuckets);
+        var line = new List<Point>(points.Count);
+        for (var i = 0; i < points.Count; i++)
         {
-            var x = i / (double)(_speedHistory.Count - 1) * SparkWidth;
-            var norm = (_speedHistory[i] - min) / span;
+            var x = i / (double)(points.Count - 1) * SparkWidth;
+            var norm = (points[i] - min) / span;
             var y = SparkHeight - padY - norm * (SparkHeight - padY * 2.0);
             line.Add(new Point(x, y));
         }
@@ -649,6 +666,28 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
 
         SparklinePoints = line;
         SparklineFillPoints = fill;
+    }
+
+    private static IReadOnlyList<double> Downsample(IReadOnlyList<double> values, int buckets)
+    {
+        if (values.Count <= buckets)
+        {
+            return values;
+        }
+
+        var result = new double[buckets];
+        for (var b = 0; b < buckets; b++)
+        {
+            var from = b * values.Count / buckets;
+            var to = Math.Max(from + 1, (b + 1) * values.Count / buckets);
+            var sum = 0.0;
+            for (var i = from; i < to; i++)
+            {
+                sum += values[i];
+            }
+            result[b] = sum / (to - from);
+        }
+        return result;
     }
 
     private void NotifyToastProperties()

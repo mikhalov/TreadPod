@@ -281,7 +281,7 @@ public sealed partial class MainViewModel
 
         var running = _currentPhase == BridgePhase.Running;
         var kmh = live?.Kmh ?? 0;
-        PaceText = running ? RscProtocol.FormatPace(kmh, Text.PaceUnit) : Unknown;
+        PaceText = running ? HeroReadout(kmh) : Unknown;
         ShowLowSpeedPaceNote = running && kmh < 2.5;
         // The board's /status has no belt time or distance, the workout summary has them.
         TimeDistanceText = Unknown;

@@ -259,7 +259,7 @@
               <Grid RowDefinitions="Auto,*,Auto">
                 <Grid Grid.Row="0" ColumnDefinitions="*,Auto">
                   <StackPanel Grid.Column="0" Spacing="2">
-                    <TextBlock Text="{Binding Text.CurrentPaceLabel}" FontSize="12" Foreground="#A1A1AA" />
+                    <TextBlock Text="{Binding HeroLabel}" FontSize="12" Foreground="#A1A1AA" />
                     <TextBlock x:Name="PaceReadoutText"
                                Text="{Binding PaceText}"
                                FontSize="30"
@@ -272,6 +272,7 @@
                   </StackPanel>
 
                   <Border Grid.Column="1"
+                          IsVisible="{Binding !ShowLowSpeedPaceNote}"
                           VerticalAlignment="Top"
                           Background="#2410B981"
                           BorderBrush="#4010B981"

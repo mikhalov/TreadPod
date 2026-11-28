@@ -2,7 +2,15 @@
 
 **Real treadmill speed on your COROS watch — zero manual pace fiddling, zero Strava duplicates.**
 
-Indoor runs on a watch usually force a single fixed speed you have to type in by hand. TreadPod turns the Windows PC sitting next to your **KingSmith R2** (`KS-SC-BLR2C`) into a silent Bluetooth foot pod for your **COROS PACE 4**, streaming real belt speed once a second. Because the watch itself records the workout, **COROS EvoLab**, automatic **COROS → Strava** sync, and **KS Fit** treadmill history all keep working untouched.
+Indoor runs on a watch usually force a single fixed speed you have to type in by hand. TreadPod turns an **ESP32 board** (recommended) or the Windows PC next to your **KingSmith R2** (`KS-SC-BLR2C`) into a silent Bluetooth foot pod for your **COROS PACE 4**, streaming real belt speed once a second. Because the watch itself records the workout, **COROS EvoLab**, automatic **COROS → Strava** sync, and **KS Fit** treadmill history all keep working untouched.
+
+Two ways to run the bridge:
+
+| | ESP32 board ([firmware/](firmware/)) | Windows PC (desktop app) |
+|---|---|---|
+| Re-pair the watch after a restart | No: static BLE address | Yes: Windows rotates the address |
+| PC must be on | No; the app only shows the board over Wi-Fi | Yes |
+| Hardware | ESP-WROOM-32 dev board + any USB power | PC Bluetooth adapter with BLE peripheral role |
 
 <table>
   <tr>
@@ -17,7 +25,7 @@ Indoor runs on a watch usually force a single fixed speed you have to type in by
   </tr>
 </table>
 
-> **Status:** Windows 11 desktop app (**C# / .NET 8 + Avalonia UI** with **Velopack** installer) is built and passes 28 automated protocol, state-machine, and headless-UI tests plus a live WinRT adapter check. Real FIT-file speed and cadence were verified via the Python prototype ([treadpod.py](treadpod.py)); a full physical run on the C# desktop build is next.
+> **Status (2026-11-28):** the ESP32 bridge is in daily use: 13.5 min run with Wi-Fi on, no drops, 1.06 km on the watch vs 1.08 km in KS Fit. The Windows app (**C# / .NET 8 + Avalonia UI**, **Velopack** installer) works either as the bridge itself or as a Wi-Fi monitor for the board; 35 app tests and 27 firmware tests pass. A full physical run on the C# PC bridge is still to do; its speed and cadence were verified with the Python prototype ([treadpod.py](treadpod.py)).
 
 ---
 
@@ -38,7 +46,7 @@ flowchart LR
     R2 -. "after run, from<br/>treadmill memory" .-> K
 ```
 
-Your PC plays two Bluetooth Low Energy roles at the same time:
+The diagram shows the PC bridge; the ESP32 board takes the PC's place with the same rules. The bridge plays two Bluetooth Low Energy roles at the same time:
 
 - **Read-only treadmill client:** Connects to the R2 only when needed and sends a single status-poll frame once a second. Never sends start, pause, or speed commands, so the treadmill's own session memory stays intact for KS Fit.
 - **Standard RSC foot pod (`0x1814`):** Advertises continuously and pushes `0x2A53` speed + cadence notifications every second.
@@ -46,8 +54,43 @@ Your PC plays two Bluetooth Low Energy roles at the same time:
 
 ### What you still do by hand
 
-1. **After restarting the app or rebooting Windows:** remove the old foot pod on the watch and add the new one (see [Why Windows forces re-pairing](#the-random-ble-address-limitation)).
+1. **PC bridge only, after restarting the app or rebooting Windows:** remove the old foot pod on the watch and add the new one (see [Why Windows forces re-pairing](#the-random-ble-address-limitation)). The ESP32 board keeps its address.
 2. **After a run (if you want KS Fit history):** open KS Fit, resume, and stop the treadmill so the R2 flushes its stored session.
+
+---
+
+## ESP32 board
+
+[firmware/](firmware/) is the same bridge as `BridgeEngine` on an ESP32 (Arduino framework, NimBLE-Arduino 2.x as BLE central and peripheral at once). Tested on an ESP-WROOM-32 with a CH340 USB chip; it runs from any USB charger or a power strip USB port.
+
+- **Static foot pod address:** the watch pairs once and reconnects after a board reset or power loss.
+- **Finds the treadmill without hardcoding:** tries devices named `KS…` or advertising `FE00`, strongest first, and accepts one only if `FE00` has notifying `FE01` and write-without-response `FE02` (the `KS-REMOTE-01` remote fails this). The accepted address is saved in NVS and used directly afterwards; `POST /treadmill/forget` clears it.
+- **Workouts and log on the board:** each workout (start/end time, running time, distance, avg/max speed, steps, avg cadence, end reason) is appended to LittleFS and survives reboots, plus a rotating debug log.
+- **Wi-Fi is optional:** the bridge works without it; with it the board syncs time over NTP (Europe/Kyiv) and serves a read-only HTTP API at `http://treadpod.local` (mDNS). Wi-Fi must be 2.4 GHz.
+- **Extra safety over the PC bridge:** no status from the treadmill for 10 s counts as a treadmill drop.
+
+### Build and flash
+
+```powershell
+cd firmware
+copy include\wifi_secrets.example.h include\wifi_secrets.h   # fill in SSID and password; the file is gitignored
+py -m pip install platformio
+py -m platformio test -e native     # 27 bridge, protocol and workout tests on the PC (needs a MinGW g++)
+py -m platformio run -e esp32dev    # build
+py -m platformio run -e esp32dev -t upload --upload-port COM3
+```
+
+On boards where auto-reset into download mode fails (`Wrong boot mode 0x13`): hold **BOOT**, tap **EN**, release **BOOT**, then flash with `esptool --before no-reset` (bootloader `0x1000`, partitions `0x8000`, `boot_app0` `0xe000`, app `0x10000`). The partition table is `min_spiffs.csv` (1.9 MB app, ~128 KB LittleFS).
+
+### HTTP API
+
+| Request | Returns |
+|---|---|
+| `GET /status` | Watch subscription, treadmill state, belt state, `kmh`, `spm` (sent to the watch), `spm_measured` (steps over the last 10 s), steps, Wi-Fi RSSI, board time, drop and timeout counters |
+| `GET /workouts?limit=N` | Saved workouts, newest first |
+| `GET /log?lines=N` | Last debug log lines |
+| `GET /treadmill` | Saved treadmill address (or `null`) and last seen name |
+| `POST /treadmill/forget` | Forgets the saved treadmill; the next search finds it again |
 
 ---
 
@@ -57,9 +100,11 @@ Built with **C# (.NET 8)**, **Avalonia UI**, native `Windows.Devices.Bluetooth` 
 
 - **Tray-first popover:** Lives cleanly in the system tray with a color-coded status dot (gray waiting · amber scanning/idle · green running · blue released for KS Fit · red Bluetooth off), optional stay-on-top pin, and an inline confirmation warning before quitting.
 - **Sleep/wake aware:** Watches Windows power resume events, restarts GATT advertising automatically, and brings back the re-pair banner.
-- **History & protocol log:** Saves completed runs locally to `%LocalAppData%\TreadPod\sessions.json`, writes rolling debug logs to `%LocalAppData%\TreadPod\logs\`, and offers 1-click Copy / Logs folder buttons in the **Log** tab.
+- **Two sources (`···` → Source):** **PC bridge** (default) runs the bridge on the PC. **Board** turns the app into a monitor for the ESP32 over Wi-Fi (host `treadpod.local` or an IP) and never starts Bluetooth, at launch or after switching. The same Status, History, and Log tabs show the board's live state, saved workouts, and log; the board's Wi-Fi, clock, drop counters, and saved treadmill (with **Forget treadmill**) show while the belt is idle. If the board stops answering, the app shows *Board unreachable* and zeroes the live readings.
+- **Running view:** pace while running, or the speed itself below `2.5 km/h` (the watch's pace floor), a speed chart over roughly the last hour, cadence, and steps. In Board mode cadence is the measured one, so it drops to `0` when you step off the belt while the watch still gets the held value (see [cadence quirk](#coros-pace-4-0x1814-rsc)).
+- **History & protocol log:** Saves completed PC-bridge runs to `%AppData%\TreadPod\sessions.json`, writes rolling debug logs to `%AppData%\TreadPod\logs\`, and offers 1-click Copy / Logs folder buttons in the **Log** tab. User data lives outside the install folder because running Setup over an existing install wipes `%LocalAppData%\TreadPod`; data left there by older versions is copied over on first start.
 - **Clean install & uninstall:** Autostart toggle (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`) cleans up automatically when uninstalled via Velopack.
-- **English / Ukrainian UI:** Built-in `EN | UK` language switch in the `···` settings menu (persisted to `%LocalAppData%\TreadPod\settings.json`).
+- **English / Ukrainian UI:** Built-in `EN | UK` language switch in the `···` settings menu (persisted with the source to `%AppData%\TreadPod\settings.json`).
 
 ### Download
 
@@ -73,7 +118,7 @@ Grab the latest Windows build from [**Releases**](https://github.com/mikhalov/Tr
 ### Build, test, and install
 
 ```powershell
-# 1. Run protocol, bridge state-machine, and Avalonia headless-UI tests (28 tests)
+# 1. Run protocol, bridge state-machine, board client, and Avalonia headless-UI tests (35 tests)
 dotnet test TreadPod.sln
 
 # 2. Install Velopack CLI once, then build publish/ and package releases\TreadPod-win-Setup.exe (no UAC needed)
@@ -88,7 +133,7 @@ dotnet tool install -g vpk
 ### First pairing on the watch
 
 1. Install and launch `TreadPod-win-Setup.exe` (installs to `%LocalAppData%\TreadPod\current\`, adds a Start Menu shortcut).
-2. On the COROS watch: **System → Accessories → Add Bluetooth** → select the PC foot pod.
+2. On the COROS watch: **System → Accessories → Add Bluetooth** → select the PC foot pod (or the board's, if you use the ESP32; then set **Source → Board** in the app).
 3. Close/disconnect **KS Fit** on your phone (the R2 accepts one BLE client at a time), then open **Indoor Run** on the watch.
 
 ---
@@ -127,9 +172,10 @@ Unlike qdomyos-zwift's text-based `0x1234` R2 driver, this hardware revision spe
 Measurement `0x2A53` (`0x04` flags, uint16 LE speed in `1/256 m/s`, uint8 cadence) with Feature `0x2A54 = 00 00`:
 
 1. **Cadence is treated as strides/min and wraps at 128:** Sending `~95` showed `191 spm` on the watch, and `130` wrapped to `2`. TreadPod sends `steps/min ÷ 2`, capped at `127`.
-2. **Cadence `0` while running breaks speed:** When RSC cadence drops to `0` mid-run, the watch ignores the pod's speed and invents its own (`16.5 km/h` instead of `6.0`). Because the R2 step counter occasionally stalls, TreadPod holds the last non-zero cadence (or `100 spm` fallback before the first step delta).
-3. **2.5 km/h pace display floor:** Below `2.5 km/h` the watch displays `—` for pace, though it still records exact speed into the `.FIT` file.
+2. **Cadence `0` while running breaks speed:** When RSC cadence drops to `0` mid-run, the watch ignores the pod's speed and invents its own (`16.5 km/h` instead of `6.0`). Because the R2 step counter occasionally stalls, TreadPod holds the last non-zero cadence (or `100 spm` fallback before the first step delta) while the belt runs, and sends `0` once the belt stops. The bridge cannot tell a stalled counter from you stepping off a running belt, so pause the watch (or stop the belt) when you step off; otherwise the watch keeps counting belt distance. The board also reports the measured cadence (`spm_measured`), which the app shows.
+3. **2.5 km/h pace display floor:** Below `2.5 km/h` the watch displays `—` for pace, though it still records exact speed into the `.FIT` file. The app shows the speed instead.
 4. **~15 s pre-start drop:** Observed on every test right before workout start; absorbed by the 30 s watch grace window.
+5. **Foot pod only in run modes:** COROS uses a foot pod in run modes; *Walk → Indoor* ignores it. For walking, record *Indoor Run* and change the activity type in Strava afterwards.
 
 ---
 
@@ -140,18 +186,23 @@ Measurement `0x2A53` (`0x04` flags, uint16 LE speed in `1/256 m/s`, uint8 cadenc
 | PC adapter (`Realtek USB VID 13D3 PID 3571`, peripheral role) | ✅ | Verified via `treadpod_test.py` and `TreadPod.App.exe --check-ble` |
 | Watch speed matches treadmill in `.FIT` | ✅ | `6.0 km/h → 1.67 m/s`, `4.5 → 1.25`, `2.0 → 0.55` |
 | Cadence after `÷ 2` fix | ✅ | `51 spm` in COROS (`191` before) |
-| Protocol, bridge timeouts & headless Avalonia UI (`dotnet test`) | ✅ | 28/28 passing + 5 rendered UI screenshots |
+| Protocol, bridge timeouts & headless Avalonia UI (`dotnet test`) | ✅ | 35/35 passing + rendered UI screenshots |
+| ESP32 firmware logic (`platformio test -e native`) | ✅ | 27/27 passing |
+| ESP32 bridge on a real run | ✅ | 13.5 min with Wi-Fi on, no drops; 1.06 km watch vs 1.08 km KS Fit; R2 released 30 s after saving; KS Fit got the session |
+| Watch reconnects after ESP32 reset | ✅ | No re-pairing |
+| ESP32 finds the treadmill, ignores the `KS-REMOTE-01` remote | ✅ | `FE00` check; saved address reconnects in ~6 s after a treadmill restart |
+| App in Board mode against the real board | ✅ | Live status, workouts, log over Wi-Fi; no Bluetooth started |
 | KS Fit gets session after PC read treadmill | ✅ / ❓ | ✅ after `r2_probe.py`; ❓ after a full bridge run |
 | Watch reconnects after app restart | ❌ | Expected: Windows assigns a new random BLE address |
 
-**Still to verify on physical devices:** a full 4–8 km/h run using the C# desktop app, 30 s grace + 3 min idle release on a live workout, KS Fit sync afterwards, COROS → Strava auto-sync on a bridged run, and address stability over 1+ hour or PC sleep.
+**Still to verify on physical devices:** a full 4–8 km/h run on the C# PC bridge, the 3 min idle release on a live workout, COROS → Strava auto-sync on a bridged run, PC address stability over 1+ hour or sleep, and treadmill link quality with the board placed far from the treadmill (signal was −77…−81 dBm).
 
 ---
 
 <details>
 <summary><b>Python diagnostic scripts (original working prototype)</b></summary>
 
-Tested on Python 3.14 (`KS*` prefix match on the first KingSmith device found):
+Tested on Python 3.14 (`KS*` prefix match on the first KingSmith device found; it can pick the `KS-REMOTE-01` remote, and so can the C# PC bridge, unlike the firmware):
 
 ```powershell
 py -m pip install bleak winrt-Windows.Devices.Bluetooth winrt-Windows.Foundation winrt-Windows.Storage.Streams winrt-Windows.Devices.Bluetooth.GenericAttributeProfile
@@ -167,8 +218,9 @@ py r2_probe.py                                  # raw read-only R2 status log
 
 | Path | Role |
 |---|---|
-| [src/TreadPod.Core](src/TreadPod.Core) | Pure C# protocol parsers (`R2Protocol`, `RscProtocol`), rolling `CadenceCalculator`, and `BridgeEngine` |
-| [src/TreadPod.App](src/TreadPod.App) | Avalonia UI tray popover, WinRT BLE client/server, autostart, sleep/wake monitor, and JSON session store |
+| [firmware](firmware) | ESP32 bridge: `lib/bridge` (protocol, lifecycle, workout, treadmill choice; tested natively), `src/main.cpp` (NimBLE, Wi-Fi, HTTP), `src/Telemetry.cpp` (LittleFS workouts and log) |
+| [src/TreadPod.Core](src/TreadPod.Core) | Pure C# protocol parsers (`R2Protocol`, `RscProtocol`), rolling `CadenceCalculator`, `BridgeEngine`, and the board HTTP client (`Board/`) |
+| [src/TreadPod.App](src/TreadPod.App) | Avalonia UI tray popover, source switching (`AppSources`), WinRT BLE client/server, autostart, sleep/wake monitor, and JSON session store |
 | [tests/TreadPod.Tests](tests/TreadPod.Tests) | xUnit protocol/bridge tests + `Avalonia.Headless.XUnit` click-through & screenshot tests |
 | [build-installer.ps1](build-installer.ps1) | Publishes `TreadPod.App` and packs `releases\TreadPod-win-Setup.exe` via Velopack |
 | [.github/workflows/release.yml](.github/workflows/release.yml) | Automated Windows release build (`Setup.exe`, `Portable.zip`, `SHA256SUMS.txt`) on `v*` tags |

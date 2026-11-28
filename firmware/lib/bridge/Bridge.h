@@ -20,7 +20,7 @@ class Bridge {
 public:
     Action tick(TimeMs now, bool watchSubscribed, ScanResult scan = ScanResult::Pending);
     Action onPollResult(TimeMs now, bool success);
-    void onPacket(TimeMs now, const uint8_t* packet, std::size_t size);
+    std::optional<R2Status> onPacket(TimeMs now, const uint8_t* packet, std::size_t size);
 
     const Snapshot& snapshot() const { return snapshot_; }
     uint32_t statusTimeouts() const { return statusTimeouts_; }

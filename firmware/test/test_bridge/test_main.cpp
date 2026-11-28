@@ -1,6 +1,7 @@
 #include <unity.h>
 
 #include <Bridge.h>
+#include <Workout.h>
 
 #include <array>
 
@@ -324,6 +325,66 @@ void advertising_does_not_retry_permanent_failures() {
 }
 }  // namespace
 
+void workout_integrates_running_intervals_and_weighted_averages() {
+    Workout workout;
+    R2Status status{1, 3.6, 0, 0, 0, 0};
+    TEST_ASSERT_TRUE(workout.sample(1000, status, 100));
+    status.speedKmh = 7.2;
+    TEST_ASSERT_FALSE(workout.sample(3000, status, 160));
+    status.beltState = 0;
+    workout.sample(4000, status, 0);
+    status.beltState = 1;
+    status.speedKmh = 3.6;
+    workout.sample(9000, status, 120);
+    const auto result = workout.finish(10000, WorkoutEnd::WatchLeft);
+    TEST_ASSERT_TRUE(result.has_value());
+    TEST_ASSERT_EQUAL_UINT64(4000, result->runningMs);
+    TEST_ASSERT_DOUBLE_WITHIN(0.001, 5.0, result->distanceM);
+    TEST_ASSERT_DOUBLE_WITHIN(0.001, 4.5, result->avgKmh());
+    TEST_ASSERT_DOUBLE_WITHIN(0.001, 7.2, result->maxKmh);
+    TEST_ASSERT_DOUBLE_WITHIN(0.001, 120.0, result->avgSpm());
+}
+
+void workout_starts_only_on_running_and_finishes_once() {
+    Workout workout;
+    R2Status status{0, 8.0, 0, 0, 0, 0};
+    TEST_ASSERT_FALSE(workout.sample(100, status, 0));
+    TEST_ASSERT_FALSE(workout.finish(200, WorkoutEnd::R2Drop).has_value());
+    status.beltState = 1;
+    status.speedKmh = 0;
+    TEST_ASSERT_TRUE(workout.sample(500, status, 100));
+    const auto result = workout.finish(500, WorkoutEnd::StatusTimeout);
+    TEST_ASSERT_TRUE(result.has_value());
+    TEST_ASSERT_EQUAL_UINT64(500, result->startMs);
+    TEST_ASSERT_EQUAL_UINT64(500, result->endMs);
+    TEST_ASSERT_TRUE(result->reason == WorkoutEnd::StatusTimeout);
+    TEST_ASSERT_DOUBLE_WITHIN(0.001, 0.0, result->avgSpm());
+    TEST_ASSERT_FALSE(workout.finish(600, WorkoutEnd::WatchLeft).has_value());
+    TEST_ASSERT_TRUE(workout.sample(700, status, 100));
+    const auto next = workout.finish(2200, WorkoutEnd::BeltIdle);
+    TEST_ASSERT_TRUE(next.has_value());
+    TEST_ASSERT_EQUAL_UINT64(700, next->startMs);
+    TEST_ASSERT_EQUAL_UINT64(1500, next->runningMs);
+    TEST_ASSERT_DOUBLE_WITHIN(0.001, 0.0, next->distanceM);
+}
+
+void workout_keeps_last_raw_counters_after_reset() {
+    Workout workout;
+    R2Status status{1, 7.2, 120, 25, 900, 0};
+    workout.sample(0, status, 100);
+    status = R2Status{1, 7.2, 1, 0, 3, 0};
+    workout.sample(1000, status, 100);
+    status = R2Status{0, 0, 2, 1, 7, 0};
+    workout.sample(2000, status, 0);
+    const auto result = workout.finish(182001, WorkoutEnd::BeltIdle);
+    TEST_ASSERT_TRUE(result.has_value());
+    TEST_ASSERT_EQUAL_UINT64(2000, result->runningMs);
+    TEST_ASSERT_DOUBLE_WITHIN(0.001, 4.0, result->distanceM);
+    TEST_ASSERT_EQUAL_INT(2, result->r2TimeS);
+    TEST_ASSERT_EQUAL_INT(1, result->r2DistanceRaw);
+    TEST_ASSERT_EQUAL_INT(7, result->steps);
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(parses_valid_r2_status);
@@ -346,5 +407,8 @@ int main() {
     RUN_TEST(valid_status_refreshes_timeout_and_silence_clears_speed);
     RUN_TEST(advertising_retries_transient_failures_after_five_seconds);
     RUN_TEST(advertising_does_not_retry_permanent_failures);
+    RUN_TEST(workout_integrates_running_intervals_and_weighted_averages);
+    RUN_TEST(workout_starts_only_on_running_and_finishes_once);
+    RUN_TEST(workout_keeps_last_raw_counters_after_reset);
     return UNITY_END();
 }

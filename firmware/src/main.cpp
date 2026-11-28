@@ -4,7 +4,7 @@
 #include <WebServer.h>
 #include <WiFi.h>
 #include <esp_sntp.h>
-#include <esp_timer.h>
+#include <esp_system.h>
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
 
@@ -15,13 +15,13 @@
 #endif
 
 #include <Bridge.h>
+#include "Telemetry.h"
 #include "wifi_secrets.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdio>
-#include <ctime>
 #include <type_traits>
 #include <utility>
 
@@ -38,8 +38,6 @@ constexpr char kKyivTimezone[] = "EET-2EEST,M3.5.0/3,M10.5.0/4";
 constexpr uint32_t kScanTimeoutMs = 10000;
 constexpr TimeMs kConnectDeadlineMs = 15000;
 constexpr TimeMs kTickIntervalMs = 1000;
-
-TimeMs nowMs() { return static_cast<TimeMs>(esp_timer_get_time()) / 1000; }
 
 enum class WatchState { Disconnected, Connected, Subscribed };
 NimBLEAdvertising* advertising = nullptr;
@@ -81,14 +79,16 @@ private:
             peer->connectReported = true;
             updateState();
         }
+        logEvent("Watch connected, handle=%u", static_cast<unsigned>(conn.getConnHandle()));
     }
 
-    void onDisconnect(NimBLEServer*, NimBLEConnInfo& conn, int) override {
+    void onDisconnect(NimBLEServer*, NimBLEConnInfo& conn, int reason) override {
         ++disconnects_;
         if (auto* peer = find(conn.getConnHandle())) {
             *peer = Peer{};
             updateState();
         }
+        logEvent("Watch disconnected, handle=%u, reason=%d", static_cast<unsigned>(conn.getConnHandle()), reason);
     }
 
     void onSubscribe(NimBLECharacteristic*, NimBLEConnInfo& conn, uint16_t value) override {
@@ -102,6 +102,8 @@ private:
             }
             updateState();
         }
+        logEvent("Watch %s, handle=%u", subscribed ? "subscribed to 0x2A53" : "unsubscribed",
+                 static_cast<unsigned>(handle));
     }
 
     Peer* registerPeer(uint16_t handle) {
@@ -205,6 +207,7 @@ public:
         scanPending_ = true;
         stage_ = Stage::Scanning;
         Serial.println("R2 scanning for KS devices");
+        logEvent("R2 scanning for KS devices");
     }
 
     void service() {
@@ -230,6 +233,7 @@ public:
                     stage_ = Stage::Ready;
                     scanResult_ = ScanResult::Connected;
                     Serial.printf("R2 connected to %s (read-only FE00)\n", candidate_.name);
+                    logEvent("R2 ready, device=%s (read-only FE00)", candidate_.name);
                 } else {
                     fail("R2 FE00 discovery or FE01 subscription failed");
                 }
@@ -241,6 +245,7 @@ public:
                 // Keep scan responses available for name matching and let the host finish the scan.
                 if (!scanPending_) {
                     if (xQueueReceive(candidateQueue_, &candidate_, 0) == pdTRUE) {
+                        logEvent("R2 found, device=%s", candidate_.name);
                         connectCandidate();
                     } else {
                         fail("R2 not found (KS Fit connected or treadmill off?)");
@@ -276,6 +281,13 @@ public:
     ScanResult takeScanResult() { return std::exchange(scanResult_, ScanResult::Pending); }
     unsigned connects() const { return connects_.load(); }
     unsigned drops() const { return drops_.load(); }
+
+    void finishWorkout(Timestamp end, WorkoutEnd reason) {
+        if (const auto summary = workout_.finish(end.uptimeMs, reason)) {
+            logEvent("Workout ended, reason=%s", workoutEndName(reason));
+            queueWorkout(*summary, workoutStart_, end);
+        }
+    }
 
     void drainPackets(Bridge& bridge) {
         xSemaphoreTake(packetMutex_, portMAX_DELAY);
@@ -316,14 +328,18 @@ private:
         char name[32];
     };
     struct Packet {
-        TimeMs time;
+        Timestamp stamp;
         uint8_t bytes[kStatusSize];
     };
 
     void applyQueuedPackets(Bridge& bridge) {
         Packet packet;
         while (xQueueReceive(packetQueue_, &packet, 0) == pdTRUE) {
-            bridge.onPacket(packet.time, packet.bytes, sizeof(packet.bytes));
+            const auto status = bridge.onPacket(packet.stamp.uptimeMs, packet.bytes, sizeof(packet.bytes));
+            if (status && workout_.sample(packet.stamp.uptimeMs, *status, bridge.snapshot().cadenceSpm)) {
+                workoutStart_ = packet.stamp;
+                logEvent("Workout started");
+            }
         }
     }
 
@@ -341,13 +357,18 @@ private:
         ++connects_;
         const ConnectionUpdate update{attempt_.load(), ConnectionEvent::Connected};
         xQueueOverwrite(connectionUpdates_, &update);
+        logEvent("R2 connected");
     }
     void onConnectFail(NimBLEClient*, int) override { deferEnded(); }
-    void onDisconnect(NimBLEClient*, int) override {
-        if (closingAttempt_.load() != attempt_.load()) {
+    void onDisconnect(NimBLEClient*, int reason) override {
+        const bool dropped = closingAttempt_.load() != attempt_.load();
+        if (dropped) {
             ++drops_;
         }
         deferEnded();
+        if (dropped) {
+            logEvent("R2 dropped, reason=%d", reason);
+        }
     }
 
     void deferEnded() {
@@ -419,7 +440,7 @@ private:
         const bool subscribed = notify->subscribe(true, [this](NimBLERemoteCharacteristic*, uint8_t* data,
                                                                size_t size, bool) {
             if (size == kStatusSize) {
-                Packet packet{nowMs(), {}};
+                Packet packet{captureTimestamp(), {}};
                 std::copy_n(data, size, packet.bytes);
                 xSemaphoreTake(packetMutex_, portMAX_DELAY);
                 if (xQueueSend(packetQueue_, &packet, 0) != pdTRUE) {
@@ -435,6 +456,7 @@ private:
 
     void fail(const char* message) {
         Serial.println(message);
+        logEvent("%s", message);
         close();
         scanResult_ = ScanResult::Failed;
     }
@@ -473,6 +495,8 @@ private:
     bool scanPending_ = false;
     bool attemptPending_ = false;
     bool discoveryPending_ = false;
+    Workout workout_;
+    Timestamp workoutStart_{};
 };
 
 R2Link r2;
@@ -491,7 +515,6 @@ static_assert(std::is_trivially_copyable_v<StatusReport>);
 
 QueueHandle_t statusReports = nullptr;
 std::atomic<bool> wifiUp{false};
-std::atomic<bool> timeSynced{false};
 
 bool configureBle() {
     if (!NimBLEDevice::init(kDeviceName) || !NimBLEDevice::setOwnAddrType(BLE_OWN_ADDR_PUBLIC) || !r2.configure()) {
@@ -543,17 +566,43 @@ void logWatchEvent(WatchState watch) {
     }
 }
 
+void releaseR2(WorkoutEnd reason) {
+    const auto end = captureTimestamp();
+    r2.close();
+    logEvent("R2 released, reason=%s", workoutEndName(reason));
+    r2.finishWorkout(end, reason);
+}
+
 void runTick(TimeMs now, bool subscribed) {
+    const auto timeouts = bridge.statusTimeouts();
     auto action = bridge.tick(now, subscribed, r2.takeScanResult());
     if (action == Action::Poll) {
         action = r2.poll(bridge);
     }
     switch (action) {
         case Action::StartScan: r2.startScan(); break;
-        case Action::CancelScan: Serial.println("R2 scan cancelled (watch absent)"); r2.close(); break;
-        case Action::ReleaseForWatch: Serial.println("R2 released (watch saved)"); r2.close(); break;
-        case Action::ReleaseForIdle: Serial.println("R2 released (3 min idle, KS Fit free)"); r2.close(); break;
-        case Action::ReleaseForR2Drop: Serial.println("R2 disconnected or status unavailable"); r2.close(); break;
+        case Action::CancelScan:
+            Serial.println("R2 scan cancelled (watch absent)");
+            r2.close();
+            logEvent("R2 scan cancelled (watch absent)");
+            break;
+        case Action::ReleaseForWatch:
+            Serial.println("R2 released (watch saved)");
+            releaseR2(WorkoutEnd::WatchLeft);
+            break;
+        case Action::ReleaseForIdle:
+            Serial.println("R2 released (3 min idle, KS Fit free)");
+            releaseR2(WorkoutEnd::BeltIdle);
+            break;
+        case Action::ReleaseForR2Drop:
+            Serial.println("R2 disconnected or status unavailable");
+            if (bridge.statusTimeouts() != timeouts) {
+                logEvent("R2 status timeout");
+                releaseR2(WorkoutEnd::StatusTimeout);
+            } else {
+                releaseR2(WorkoutEnd::R2Drop);
+            }
+            break;
         case Action::None:
         case Action::Poll:
             break;
@@ -579,32 +628,31 @@ void sendStatus(WebServer& server) {
     StatusReport report{};
     xQueuePeek(statusReports, &report, 0);
 
-    char localTime[28] = "null";
-    if (timeSynced.load()) {
-        const auto now = std::time(nullptr);
-        std::tm local{};
-        char iso[25];
-        if (localtime_r(&now, &local) && std::strftime(iso, sizeof(iso), "%Y-%m-%dT%H:%M:%S%z", &local) == 24) {
-            std::snprintf(localTime, sizeof(localTime), "\"%.22s:%s\"", iso, iso + 22);
-        }
+    char iso[26], localTime[28] = "null";
+    formatLocalTime(captureTimestamp(), iso);
+    if (*iso) {
+        std::snprintf(localTime, sizeof(localTime), "\"%s\"", iso);
     }
+    char littleFsFree[16];
+    formatLittleFsFree(littleFsFree);
 
     char belt[5] = "null";
     if (report.bridge.beltState) {
         std::snprintf(belt, sizeof(belt), "%u", static_cast<unsigned>(*report.bridge.beltState));
     }
-    char json[512];
+    char json[640];
     std::snprintf(json, sizeof(json),
                   "{\"uptime_ms\":%llu,\"time\":%s,\"wifi_rssi\":%ld,"
                   "\"watch\":{\"subscribed\":%s,\"subscribed_handles\":%u},"
                   "\"r2_state\":\"%s\",\"belt_state\":%s,\"kmh\":%.1f,\"spm\":%d,\"steps\":%d,"
                   "\"watch_connects\":%u,\"watch_disconnects\":%u,\"r2_connects\":%u,"
-                  "\"r2_drops\":%u,\"r2_status_timeouts\":%u}",
+                  "\"r2_drops\":%u,\"r2_status_timeouts\":%u,"
+                  "\"firmware_build_time\":\"%s\",\"littlefs_free_bytes\":%s}",
                   static_cast<unsigned long long>(nowMs()), localTime, static_cast<long>(WiFi.RSSI()),
                   report.subscribedHandles ? "true" : "false", report.subscribedHandles,
                   r2Label(report.bridge.r2), belt, report.bridge.speedKmh, report.bridge.cadenceSpm,
                   report.bridge.steps, report.watchConnects, report.watchDisconnects, report.r2Connects,
-                  report.r2Drops, report.r2StatusTimeouts);
+                  report.r2Drops, report.r2StatusTimeouts, kFirmwareBuildTime, littleFsFree);
     server.send(200, "application/json", json);
 }
 
@@ -614,6 +662,7 @@ void onWifiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
         lastIp = IPAddress(info.got_ip.ip_info.ip.addr);
         wifiUp = true;
         Serial.printf("Wi-Fi connected, IP %s\n", lastIp.toString().c_str());
+        logEvent("Wi-Fi up, reason=0, IP %s", lastIp.toString().c_str());
     } else if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
         // Reason codes: 201 no AP found (wrong SSID or 5 GHz), 15/204 handshake failed (wrong password).
         static uint8_t lastReason = 0;
@@ -621,13 +670,16 @@ void onWifiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
         if (wifiUp.exchange(false) || reason != lastReason) {
             Serial.printf("Wi-Fi disconnected, reason %u, last IP %s\n", reason, lastIp.toString().c_str());
         }
+        logEvent("Wi-Fi down, reason=%u, last IP %s", static_cast<unsigned>(reason), lastIp.toString().c_str());
         lastReason = reason;
     } else if (event == ARDUINO_EVENT_WIFI_STA_LOST_IP && wifiUp.exchange(false)) {
         Serial.printf("Wi-Fi lost IP %s\n", lastIp.toString().c_str());
+        logEvent("Wi-Fi lost IP %s", lastIp.toString().c_str());
     }
 }
 
 void wifiTask(void*) {
+    mountTelemetry();
     WiFi.onEvent(onWifiEvent);
     WiFi.mode(WIFI_STA);
     const int found = WiFi.scanNetworks();
@@ -641,13 +693,15 @@ void wifiTask(void*) {
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
     while (!wifiUp.load()) {
+        serviceTelemetry();
         vTaskDelay(pdMS_TO_TICKS(100));
     }
 
     sntp_set_time_sync_notification_cb([](timeval*) {
-        if (!timeSynced.exchange(true)) {
+        if (markTimeSynced()) {
             Serial.println("NTP synced");
         }
+        logEvent("NTP synced");
     });
     configTzTime(kKyivTimezone, "pool.ntp.org");
     if (MDNS.begin(kHostname)) {
@@ -658,8 +712,11 @@ void wifiTask(void*) {
 
     WebServer server(80);
     server.on("/status", HTTP_GET, [&server] { sendStatus(server); });
+    server.on("/workouts", HTTP_GET, [&server] { sendWorkouts(server); });
+    server.on("/log", HTTP_GET, [&server] { sendLog(server); });
     server.begin();
     for (;;) {
+        serviceTelemetry();
         if (wifiUp.load()) {
             server.handleClient();
         }
@@ -670,6 +727,10 @@ void wifiTask(void*) {
 
 void setup() {
     Serial.begin(115200);
+    initTelemetry();
+    const auto resetReason = static_cast<unsigned>(esp_reset_reason());
+    logEvent("Boot, reset_reason=%u, build=%s", resetReason, kFirmwareBuildTime);
+    Serial.printf("Boot, reset_reason=%u, build=%s\n", resetReason, kFirmwareBuildTime);
     if (!r2.allocate() || !watchPeers.allocate()) {
         advertisingRetry.failed(nowMs(), false);
         Serial.println("Could not allocate BLE queues or discovery task");

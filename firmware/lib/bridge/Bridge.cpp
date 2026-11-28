@@ -74,13 +74,13 @@ Action Bridge::onPollResult(TimeMs now, bool success) {
     return Action::None;
 }
 
-void Bridge::onPacket(TimeMs now, const uint8_t* packet, std::size_t size) {
+std::optional<R2Status> Bridge::onPacket(TimeMs now, const uint8_t* packet, std::size_t size) {
     if (!r2Connected()) {
-        return;
+        return std::nullopt;
     }
     const auto status = parseStatus(packet, size);
     if (!status || !isKnownBeltState(status->beltState)) {
-        return;
+        return std::nullopt;
     }
 
     lastStatus_ = now;
@@ -90,7 +90,7 @@ void Bridge::onPacket(TimeMs now, const uint8_t* packet, std::size_t size) {
         snapshot_.speedKmh = 0;
         snapshot_.cadenceSpm = 0;
         snapshot_.r2 = R2State::ConnectedIdle;
-        return;
+        return status;
     }
 
     int spm = cadence_.update(now, status->steps);
@@ -103,6 +103,7 @@ void Bridge::onPacket(TimeMs now, const uint8_t* packet, std::size_t size) {
     snapshot_.r2 = R2State::Running;
     ranOnThisConnection_ = true;
     idleSince_.reset();
+    return status;
 }
 
 Measurement Bridge::measurement() const {

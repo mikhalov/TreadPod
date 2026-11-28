@@ -89,11 +89,13 @@ std::optional<R2Status> Bridge::onPacket(TimeMs now, const uint8_t* packet, std:
     if (!status->isRunning()) {
         snapshot_.speedKmh = 0;
         snapshot_.cadenceSpm = 0;
+        snapshot_.measuredCadenceSpm = 0;
         snapshot_.r2 = R2State::ConnectedIdle;
         return status;
     }
 
     int spm = cadence_.update(now, status->steps);
+    snapshot_.measuredCadenceSpm = spm;
     if (spm == 0) {
         spm = lastNonZeroCadenceSpm_ > 0 ? lastNonZeroCadenceSpm_ : kFallbackSpm;
     }
@@ -118,6 +120,7 @@ void Bridge::release(bool blockWorkout) {
     snapshot_.r2 = blockWorkout ? R2State::ReleasedForKsFit : R2State::WaitingForWatch;
     snapshot_.speedKmh = 0;
     snapshot_.cadenceSpm = 0;
+    snapshot_.measuredCadenceSpm = 0;
     snapshot_.beltState.reset();
     idleSince_.reset();
     ranOnThisConnection_ = false;

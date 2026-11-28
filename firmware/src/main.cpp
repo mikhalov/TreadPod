@@ -696,13 +696,13 @@ void sendStatus(WebServer& server) {
     std::snprintf(json, sizeof(json),
                   "{\"uptime_ms\":%llu,\"time\":%s,\"wifi_rssi\":%ld,"
                   "\"watch\":{\"subscribed\":%s,\"subscribed_handles\":%u},"
-                  "\"r2_state\":\"%s\",\"belt_state\":%s,\"kmh\":%.1f,\"spm\":%d,\"steps\":%d,"
+                  "\"r2_state\":\"%s\",\"belt_state\":%s,\"kmh\":%.1f,\"spm\":%d,\"spm_measured\":%d,\"steps\":%d,"
                   "\"watch_connects\":%u,\"watch_disconnects\":%u,\"r2_connects\":%u,"
                   "\"r2_drops\":%u,\"r2_status_timeouts\":%u,"
                   "\"firmware_build_time\":\"%s\",\"littlefs_free_bytes\":%s}",
                   static_cast<unsigned long long>(nowMs()), localTime, static_cast<long>(WiFi.RSSI()),
                   report.subscribedHandles ? "true" : "false", report.subscribedHandles,
-                  r2Label(report.bridge.r2), belt, report.bridge.speedKmh, report.bridge.cadenceSpm,
+                  r2Label(report.bridge.r2), belt, report.bridge.speedKmh, report.bridge.cadenceSpm, report.bridge.measuredCadenceSpm,
                   report.bridge.steps, report.watchConnects, report.watchDisconnects, report.r2Connects,
                   report.r2Drops, report.r2StatusTimeouts, kFirmwareBuildTime, littleFsFree);
     server.send(200, "application/json", json);

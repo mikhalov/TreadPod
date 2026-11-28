@@ -144,6 +144,10 @@ public sealed class MainWindowHeadlessTests
                 vm.ApplyBoardStatus(running, unreachable: false);
                 FlushUi();
                 Assert.StartsWith("6.5", vm.SpeedText);
+                Assert.Equal("80 spm", vm.CadenceText);
+                // Off the belt the watch keeps the held cadence, the window shows the steps really taken.
+                vm.ApplyBoardStatus(running with { SpmMeasured = 0 }, unreachable: false);
+                Assert.Equal("0 spm", vm.CadenceText);
                 Assert.Equal("Current pace", vm.HeroLabel);
                 Assert.Equal("9:14 /km", vm.PaceText);
                 // Ten minutes of 1 s samples stay on the chart, averaged down to 120 points.

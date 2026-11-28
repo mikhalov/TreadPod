@@ -38,6 +38,7 @@ public sealed class BoardClientTests
         Assert.Equal(1, status.BeltState);
         Assert.Equal(0.5, status.Kmh);
         Assert.Equal(67, status.Spm);
+        Assert.Null(status.SpmMeasured);
         Assert.Equal(45, status.Steps);
         Assert.Equal(0L, status.WatchDisconnects);
         Assert.Equal(3L, status.R2Connects);
@@ -88,6 +89,11 @@ public sealed class BoardClientTests
         Assert.Null(board.LastStatus!.Time);
         Assert.Null(board.LastStatus.BeltState);
         Assert.Null(board.LastStatus.Watch);
+
+        body = """{"spm":67,"spm_measured":0}""";
+        Assert.True(await board.PollStatusAsync());
+        Assert.Equal(67, board.LastStatus!.Spm);
+        Assert.Equal(0, board.LastStatus.SpmMeasured);
         Assert.Null(board.LastStatus.Steps);
 
         body = "invalid JSON";

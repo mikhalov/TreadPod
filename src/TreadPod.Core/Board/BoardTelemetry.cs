@@ -18,7 +18,10 @@ public sealed record BoardStatus(
     long? R2Drops,
     long? R2StatusTimeouts,
     string? FirmwareBuildTime,
-    long? LittlefsFreeBytes);
+    long? LittlefsFreeBytes,
+    // Steps over the last 10 s; Spm is what the watch gets and is held through step-counter stalls.
+    // Missing on firmware before 2026-11-28 evening.
+    int? SpmMeasured = null);
 
 public sealed record BoardWorkout(
     DateTimeOffset? StartTime,

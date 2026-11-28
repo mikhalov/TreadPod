@@ -276,7 +276,7 @@ public sealed partial class MainViewModel
         };
         PipeLabel = _boardUnreachable ? Text.BoardOffline : _lastBoardStatus is null ? Text.BoardConnecting : Text.BoardOnline;
         SpeedText = NumberWithUnit(_boardUnreachable ? 0 : _lastBoardStatus?.Kmh, "0.0", Text.SpeedUnit);
-        CadenceText = NumberWithUnit(_boardUnreachable ? 0 : _lastBoardStatus?.Spm, "0", Text.CadenceUnit);
+        CadenceText = NumberWithUnit(_boardUnreachable ? 0 : _lastBoardStatus?.SpmMeasured ?? _lastBoardStatus?.Spm, "0", Text.CadenceUnit);
         StepsText = live?.Steps is { } steps ? FormatThousands(steps) : Unknown;
 
         var running = _currentPhase == BridgePhase.Running;

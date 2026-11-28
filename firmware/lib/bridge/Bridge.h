@@ -12,7 +12,8 @@ struct Snapshot {
     R2State r2 = R2State::WaitingForWatch;
     std::optional<uint8_t> beltState;
     double speedKmh = 0;
-    int cadenceSpm = 0;
+    int cadenceSpm = 0;          // sent to the watch: held through step-counter stalls, never 0 while running
+    int measuredCadenceSpm = 0;  // from the step counter over the last 10 s, 0 when no steps
     int steps = 0;
 };
 

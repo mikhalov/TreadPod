@@ -252,8 +252,10 @@ void stall_and_unknown_state_keep_speed_and_last_cadence() {
     emit(bridge, 1100, 1, 65, 100);
     emit(bridge, 6100, 1, 65, 114);
     TEST_ASSERT_EQUAL_INT(168, bridge.snapshot().cadenceSpm);
+    TEST_ASSERT_EQUAL_INT(168, bridge.snapshot().measuredCadenceSpm);
     emit(bridge, 21100, 1, 65, 114);
     TEST_ASSERT_EQUAL_INT(168, bridge.snapshot().cadenceSpm);
+    TEST_ASSERT_EQUAL_INT(0, bridge.snapshot().measuredCadenceSpm);
     emit(bridge, 22100, 15, 0, 120);
     TEST_ASSERT_DOUBLE_WITHIN(0.001, 6.5, bridge.snapshot().speedKmh);
     TEST_ASSERT_EQUAL_INT(168, bridge.snapshot().cadenceSpm);

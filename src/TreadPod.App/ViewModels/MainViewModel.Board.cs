@@ -421,12 +421,18 @@ public sealed partial class MainViewModel
                     : Unknown;
             var duration = NumberWithUnit(workout.RunningS, "0.###", Text.SecondsUnit);
             var steps = Format(Text.BoardWorkoutStepsFormat, workout.Steps is { } count ? FormatThousands(count) : Unknown);
+            var detail = Text.LocalizeBoardEndReason(workout.EndReason) ?? Unknown;
+            if (workout.Resumes is > 0)
+            {
+                var gap = workout.GapS?.ToString("0.###", Culture) ?? Unknown;
+                detail += $" · {Format(Text.BoardWorkoutDropsFormat, workout.Resumes, gap)}";
+            }
             Sessions.Add(new SessionItemViewModel(
                 title,
                 $"{Text.LocalizeBoardWorkoutKind(workout.Kind)} · {duration} · {steps}",
                 NumberWithUnit(workout.DistanceMIntegrated, "0.##", Text.MetersUnit),
                 Format(Text.BoardAverageFormat, NumberWithUnit(workout.AvgKmh, "0.##", Text.SpeedUnit)),
-                Text.LocalizeBoardEndReason(workout.EndReason) ?? Unknown));
+                detail));
         }
 
         OnPropertyChanged(nameof(HasSessions));

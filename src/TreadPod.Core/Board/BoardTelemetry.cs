@@ -6,6 +6,8 @@ public sealed record BoardWatch(bool? Subscribed, int? SubscribedHandles);
 
 public sealed record BoardSession(string? Kind, double? RunningS, double? DistanceM, int? Steps);
 
+public sealed record BoardBoot(long? Count, string? ResetReason, long? PreviousUptimeS);
+
 public sealed record BoardStatus(
     long? UptimeMs,
     DateTimeOffset? Time,
@@ -27,7 +29,9 @@ public sealed record BoardStatus(
     // Missing on firmware before 2026-11-28 evening.
     int? SpmMeasured = null,
     BoardSession? Session = null,
-    [property: JsonPropertyName("ksfit_release")] bool? KsFitRelease = null);
+    [property: JsonPropertyName("ksfit_release")] bool? KsFitRelease = null,
+    BoardBoot? Boot = null,
+    int? R2Rssi = null);
 
 public sealed record BoardWorkout(
     DateTimeOffset? StartTime,
@@ -43,6 +47,12 @@ public sealed record BoardWorkout(
     double? MaxKmh,
     double? AvgSpm,
     string? EndReason,
-    string? Kind = "run");
+    string? Kind = "run",
+    int? Resumes = null,
+    double? GapS = null,
+    long? MaxStatusGapMs = null,
+    int? R2RssiMin = null,
+    double? R2RssiAvg = null,
+    long? HttpRequests = null);
 
 public sealed record BoardTreadmill(string? Saved, string? Name);

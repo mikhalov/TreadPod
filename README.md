@@ -67,7 +67,10 @@ The diagram shows the PC bridge. Both sources play two Bluetooth Low Energy role
 - **Static foot pod address:** the watch pairs once and reconnects after a board reset or power loss.
 - **Automatic search.** Uses the saved NVS address when available. Otherwise, it checks devices named `KS…` or advertising `FE00` for notifying `FE01` and write-without-response `FE02`. Failed searches back off from 10 to 60 s. A watch subscription triggers an immediate attempt.
 - **Local history.** Belt motion without the watch starts a walk. A watch subscription switches an open walk to a run. The run ends when the 30 s watch grace period expires, and continued belt motion starts a new walk. A treadmill drop, including 10 s without a status packet, ends the session. Three minutes of belt idle ends a walk. LittleFS stores every run and walks with at least 120 s of belt motion.
+- **Recovery.** The board saves an open workout to `/littlefs/open_workout.json` at the start, every 60 s, and when the kind changes. At boot it archives eligible checkpoints with `end_reason: "reboot"` and the checkpoint's end time. The checkpoint is removed after recovery or normal finish.
 - **Optional Wi-Fi.** 2.4 GHz Wi-Fi adds NTP time (Europe/Kyiv) and the API at `http://treadpod.local`. The KS Fit release setting is off by default and persists in NVS.
+- **Debug log.** The board keeps a 16 KB log and one rotated copy. Boot, R2 drops and timeouts, workout start and finish, and Wi-Fi down flush promptly. Other lines can wait 30 s. On a soft reset, the board restores up to 20 valid recent lines from RTC memory.
+- **R2 diagnostics.** Failed searches log once, then at most every 30 min until the R2 is found. The first failed reconnect after a drop checks for the R2's advertisement. Drop lines include 10 s of poll attempts, writes accepted by NimBLE, status packets, and HTTP requests, plus loop timing, radio readings, belt state, and heap. The poll uses write without response.
 
 ### Build and flash
 
@@ -95,10 +98,11 @@ The PC POSTs `firmware.bin` to `/update` (HTTP basic auth, user `treadpod`, pass
 
 | Request | Returns |
 |---|---|
-| `GET /status` | Watch, belt, speed, cadence, steps, Wi-Fi, time and drop counters. Includes `ksfit_release` (boolean) and `session` (`null` or an object with `kind`, `running_s`, `distance_m`, and `steps`). |
-| `GET /workouts?limit=N` | Saved workouts, newest first. `kind` is `walk` or `run`. The app reads older entries as runs. |
+| `GET /status` | Watch, belt, speed, cadence, steps, Wi-Fi, time, and drop counters. Includes `ksfit_release`, `session` (`null` or `kind`, `running_s`, `distance_m`, `steps`), `boot` (`count`, `reset_reason`, `previous_uptime_s`), `heap_free`, `heap_min`, `r2_rssi` (dBm or `null`), and `r2_search_failures` since boot. |
+| `GET /boots` | Last 10 boots from NVS, newest first. Each has the same fields as `boot` plus `time`, filled in after NTP sync. Unknown previous uptime and wall time are `null`. |
+| `GET /workouts?limit=N` | Saved workouts, newest first. `kind` is `walk` or `run`. Recovered entries use `end_reason: "reboot"`. New records include `boot_count`, `max_status_gap_ms`, `r2_rssi_min`, `r2_rssi_avg` (both `null` without a reading), and `http_requests`. The app reads older entries as runs and accepts optional `resumes` and `gap_s`. |
 | `POST /settings?ksfit_release=0\|1` | Saves the KS Fit release setting and returns 204. |
-| `GET /log?lines=N` | Last debug log lines |
+| `GET /log?lines=N` | Last debug log lines, including the rotated segment and pending lines. |
 | `GET /treadmill` | Saved treadmill address (or `null`) and last seen name |
 | `POST /treadmill/forget` | Forgets the saved treadmill; the next search finds it again |
 | `POST /update` | Firmware image as the raw body, basic auth; replies and reboots into it (see Wi-Fi update) |

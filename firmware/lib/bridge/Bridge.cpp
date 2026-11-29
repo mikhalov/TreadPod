@@ -122,7 +122,14 @@ std::optional<R2Status> Bridge::onPacket(TimeMs now, const uint8_t* packet, std:
         return std::nullopt;
     }
     const auto status = parseStatus(packet, size);
-    if (!status || !isKnownBeltState(status->beltState)) {
+    if (!status) {
+        return std::nullopt;
+    }
+    if (lastStatusPacket_) {
+        workout_.sampleStatusGap(now - *lastStatusPacket_);
+    }
+    lastStatusPacket_ = now;
+    if (!isKnownBeltState(status->beltState)) {
         return std::nullopt;
     }
 
@@ -194,6 +201,7 @@ void Bridge::release(TimeMs now, WorkoutEnd reason, bool blockWorkout) {
     idleSince_.reset();
     beltStoppedSince_.reset();
     lastPacket_.reset();
+    lastStatusPacket_.reset();
     ranOnThisConnection_ = false;
     lastNonZeroCadenceSpm_ = 0;
     releasedForWorkout_ = blockWorkout;

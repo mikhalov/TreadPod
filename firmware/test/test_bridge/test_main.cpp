@@ -607,6 +607,35 @@ void workout_keeps_last_raw_counters_after_reset() {
     TEST_ASSERT_EQUAL_INT(7, result->steps);
 }
 
+void workout_link_metrics_follow_session_boundaries() {
+    Bridge bridge;
+    connect(bridge, false);
+    emit(bridge, 2000, 1, 36, 10);
+    TEST_ASSERT_EQUAL_UINT64(0, bridge.session(2000)->maxStatusGapMs);
+    TEST_ASSERT_FALSE(bridge.session(2000)->r2RssiAvg().has_value());
+
+    bridge.sampleR2Rssi(-80);
+    emit(bridge, 4100, 1, 36, 20);
+    bridge.sampleR2Rssi(-71);
+    emit(bridge, 5100, 1, 36, 30);
+    TEST_ASSERT_TRUE(bridge.tick(5100, true) == Action::Poll);
+    TEST_ASSERT_TRUE(bridge.onPollResult(5100, true) == Action::None);
+    const auto walk = bridge.takeFinishedWorkout();
+    TEST_ASSERT_EQUAL_UINT64(2100, walk->maxStatusGapMs);
+    TEST_ASSERT_EQUAL_INT(-80, walk->r2RssiMin);
+    TEST_ASSERT_DOUBLE_WITHIN(0.001, -75.5, *walk->r2RssiAvg());
+
+    const auto run = bridge.session(5300);
+    TEST_ASSERT_EQUAL_UINT64(5300, run->endMs);
+    TEST_ASSERT_EQUAL_UINT64(0, run->maxStatusGapMs);
+    TEST_ASSERT_FALSE(run->r2RssiAvg().has_value());
+    emit(bridge, 8400, 1, 72, 42);
+    TEST_ASSERT_TRUE(bridge.onPollResult(18400, true) == Action::ReleaseForR2Drop);
+    const auto finished = bridge.takeFinishedWorkout();
+    TEST_ASSERT_EQUAL_UINT64(3300, finished->maxStatusGapMs);
+    TEST_ASSERT_TRUE(finished->reason == WorkoutEnd::StatusTimeout);
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(parses_valid_r2_status);
@@ -644,5 +673,6 @@ int main() {
     RUN_TEST(workout_integrates_running_intervals_and_weighted_averages);
     RUN_TEST(workout_starts_only_on_running_and_finishes_once);
     RUN_TEST(workout_keeps_last_raw_counters_after_reset);
+    RUN_TEST(workout_link_metrics_follow_session_boundaries);
     return UNITY_END();
 }

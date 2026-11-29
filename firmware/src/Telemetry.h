@@ -24,7 +24,17 @@ const char* workoutKindName(WorkoutKind kind);
 
 void initTelemetry();
 void logEvent(const char* format, ...) __attribute__((format(printf, 1, 2)));
-void queueWorkout(const WorkoutSummary& summary, Timestamp start, Timestamp end);
+void logPromptly(const char* format, ...) __attribute__((format(printf, 1, 2)));
+void updateUptimeHeartbeat(TimeMs now);
+
+struct WorkoutRecord {
+    WorkoutSummary summary;
+    Timestamp start;
+    Timestamp end;
+    uint32_t sequence;
+};
+
+void queueWorkout(const WorkoutRecord& workout);
 
 struct TreadmillBinding {
     std::optional<TreadmillAddress> saved;
@@ -41,8 +51,10 @@ void changeSettings(WebServer& server);
 
 // Only the Wi-Fi task mounts, reads, or writes LittleFS.
 void mountTelemetry();
-void serviceTelemetry();
+void serviceTelemetry(const std::optional<WorkoutRecord>& openWorkout);
+void formatBootStatus(char (&value)[128]);
 void formatLittleFsFree(char (&value)[16]);
+void sendBoots(WebServer& server);
 void sendWorkouts(WebServer& server);
 void sendLog(WebServer& server);
 

@@ -40,10 +40,62 @@ constexpr char kKyivTimezone[] = "EET-2EEST,M3.5.0/3,M10.5.0/4";
 constexpr uint32_t kScanTimeoutMs = 10000;
 constexpr TimeMs kConnectDeadlineMs = 15000;
 constexpr TimeMs kTickIntervalMs = 1000;
+constexpr TimeMs kRssiIntervalMs = 30000;
+constexpr TimeMs kSearchLogIntervalMs = 30 * 60 * 1000;
+constexpr uint32_t kDropProbeMs = 2000;
 
 enum class WatchState { Disconnected, Connected, Subscribed };
 NimBLEAdvertising* advertising = nullptr;
 AdvertisingRetry advertisingRetry;
+TimeMs maxLoopGap = 0;
+std::atomic<uint32_t> httpRequests{0};
+std::atomic<uint32_t> lastHttpMs{0};
+std::atomic<int> wifiRssi{0};
+
+// A single producer per counter. Use 100 ms buckets for the rolling 10 s totals.
+class RecentEvents {
+public:
+    void add(TimeMs now) {
+        const auto tick = static_cast<uint32_t>(now / kBucketMs);
+        auto& bucket = buckets_[tick % buckets_.size()];
+        if (bucket.tick.load() == tick) {
+            ++bucket.count;
+        } else {
+            bucket.tick = UINT32_MAX;
+            bucket.count = 1;
+            bucket.tick = tick;
+        }
+    }
+
+    unsigned count(TimeMs now) const {
+        const auto tick = static_cast<uint32_t>(now / kBucketMs);
+        unsigned sum = 0;
+        for (const auto& bucket : buckets_) {
+            const auto before = bucket.tick.load();
+            const auto count = bucket.count.load();
+            if (before != UINT32_MAX && tick - before < buckets_.size() && bucket.tick.load() == before) {
+                sum += count;
+            }
+        }
+        return sum;
+    }
+
+    void clear() {
+        for (auto& bucket : buckets_) {
+            bucket.tick = UINT32_MAX;
+        }
+    }
+
+private:
+    static constexpr unsigned kBucketMs = 100;
+    struct Bucket {
+        std::atomic<uint32_t> tick{UINT32_MAX};
+        std::atomic<unsigned> count{0};
+    };
+    std::array<Bucket, 10000 / kBucketMs> buckets_;
+};
+
+RecentEvents recentHttp;
 
 class WatchPeers : public NimBLEServerCallbacks, public NimBLECharacteristicCallbacks {
 public:
@@ -162,21 +214,36 @@ private:
 
 WatchPeers watchPeers;
 
+std::optional<Timestamp> workoutStart;
+uint32_t httpAtWorkoutStart = 0;
+uint32_t workoutSequence = 0;
+
 void recordWorkoutEvents(Bridge& bridge, Timestamp stamp) {
-    static std::optional<Timestamp> start;
-    if (const auto summary = bridge.takeFinishedWorkout()) {
+    const auto requests = httpRequests.load();
+    if (auto summary = bridge.takeFinishedWorkout()) {
+        summary->httpRequests = requests - httpAtWorkoutStart;
+        queueWorkout({*summary, workoutStart.value_or(Timestamp{summary->startMs, 0}), stamp, workoutSequence});
         if (summary->shouldSave()) {
-            logEvent("Workout ended, kind=%s, reason=%s", workoutKindName(summary->kind), workoutEndName(summary->reason));
-            queueWorkout(*summary, start.value_or(Timestamp{summary->startMs, 0}), stamp);
+            logPromptly("Workout ended, kind=%s, reason=%s", workoutKindName(summary->kind), workoutEndName(summary->reason));
         } else {
-            logEvent("walk dropped, %llu s", static_cast<unsigned long long>(summary->runningMs / 1000));
+            logPromptly("walk dropped, %llu s", static_cast<unsigned long long>(summary->runningMs / 1000));
         }
-        start.reset();
+        workoutStart.reset();
     }
-    if (const auto kind = bridge.sessionKind(); kind && !start) {
-        start = stamp;
-        logEvent("Workout started, kind=%s", workoutKindName(*kind));
+    if (const auto kind = bridge.sessionKind(); kind && !workoutStart) {
+        ++workoutSequence;
+        workoutStart = stamp;
+        httpAtWorkoutStart = requests;
+        logPromptly("Workout started, kind=%s", workoutKindName(*kind));
     }
+}
+
+std::optional<WorkoutRecord> openWorkout(const Bridge& bridge, Timestamp stamp) {
+    if (auto current = bridge.session(stamp.uptimeMs)) {
+        current->httpRequests = httpRequests.load() - httpAtWorkoutStart;
+        return WorkoutRecord{*current, workoutStart.value_or(Timestamp{current->startMs, 0}), stamp, workoutSequence};
+    }
+    return std::nullopt;
 }
 
 class R2Link : private NimBLEScanCallbacks, private NimBLEClientCallbacks {
@@ -228,16 +295,14 @@ public:
 
         scanEnded_ = false;
         if (!scanner_->start(kScanTimeoutMs, false, false)) {
-            fail("R2 could not start scan");
+            fail("could not start scan");
             return;
         }
         scanPending_ = true;
         stage_ = Stage::Scanning;
-        Serial.println("R2 scanning for KS or FE00 devices");
-        logEvent("R2 scanning for KS or FE00 devices");
     }
 
-    void service() {
+    void service(const Snapshot& snapshot, bool subscribed) {
         auto event = ConnectionEvent::None;
         ConnectionUpdate update;
         if (xQueueReceive(connectionUpdates_, &update, 0) == pdTRUE && update.attempt == attempt_.load()) {
@@ -245,6 +310,7 @@ public:
             if (event == ConnectionEvent::Ended) {
                 attemptPending_ = false;
                 writer_ = nullptr;
+                reportDisconnected(snapshot, subscribed);
             }
         }
         if (scanEnded_.load()) {
@@ -259,9 +325,12 @@ public:
                     writer_ = discovery.writer;
                     stage_ = Stage::Ready;
                     scanResult_ = ScanResult::Connected;
+                    nextRssi_ = nowMs();
+                    searchStreak_ = 0;
+                    droppedAddress_.reset();
                     const auto address = candidateAddress().toString();
                     Serial.printf("R2 connected to %s (read-only FE00)\n", address.c_str());
-                    logEvent("R2 accepted %s (read-only FE00)", address.c_str());
+                    logEvent("R2 found %s (read-only FE00)", address.c_str());
                     if (!usingSavedAddress_) {
                         rememberTreadmill(candidate_, searchRevision_);
                         candidates_ = {};
@@ -286,6 +355,21 @@ public:
                     }
                     scanner_->clearResults();
                     connectNextCandidate();
+                }
+                break;
+            case Stage::DropProbe:
+                if (!scanPending_) {
+                    const NimBLEAddress target(probeAddress_->bytes.data(), probeAddress_->type);
+                    const auto* device = scanner_->getResults().getDevice(target);
+                    if (device) {
+                        logEvent("R2 after drop: advertising, RSSI=%d", device->getRSSI());
+                    } else {
+                        logEvent("R2 after drop: not advertising (off or held by another central)");
+                    }
+                    scanner_->clearResults();
+                    probeAddress_.reset();
+                    stage_ = Stage::Idle;
+                    scanResult_ = ScanResult::Failed;
                 }
                 break;
             case Stage::Connecting:
@@ -316,6 +400,20 @@ public:
     ScanResult takeScanResult() { return std::exchange(scanResult_, ScanResult::Pending); }
     unsigned connects() const { return connects_.load(); }
     unsigned drops() const { return drops_.load(); }
+    unsigned searchFailures() const { return searchFailures_; }
+    std::optional<int> rssi() const {
+        return stage_ == Stage::Ready && client_->isConnected() ? rssi_ : std::nullopt;
+    }
+
+    void reportDisconnected(const Snapshot& snapshot, bool subscribed) {
+        if (stage_ == Stage::Ready && !client_->isConnected() && !dropLogged_) {
+            xSemaphoreTake(packetMutex_, portMAX_DELAY);
+            const auto lastStatus = lastStatusAt_;
+            const auto now = nowMs();
+            xSemaphoreGive(packetMutex_);
+            logDrop(now, false, lastStatus, snapshot, subscribed);
+        }
+    }
 
     void drainPackets(Bridge& bridge) {
         xSemaphoreTake(packetMutex_, portMAX_DELAY);
@@ -323,15 +421,38 @@ public:
         xSemaphoreGive(packetMutex_);
     }
 
-    Action poll(Bridge& bridge) {
-        const bool success = writer_ && client_->isConnected() &&
-                             writer_->writeValue(kAskStats.data(), kAskStats.size(), false);
+    Action poll(Bridge& bridge, bool subscribed) {
+        const auto now = nowMs();
+        std::optional<int> rssiSample;
+        if (stage_ == Stage::Ready && client_->isConnected() && now >= nextRssi_) {
+            nextRssi_ = now + kRssiIntervalMs;
+            if (const int sample = client_->getRssi()) {
+                rssi_ = sample;
+                rssiSample = sample;
+            }
+        }
+        bool success = false;
+        if (writer_ && client_->isConnected()) {
+            recentPolls_.add(nowMs());
+            success = writer_->writeValue(kAskStats.data(), kAskStats.size(), false);
+            if (success) {
+                recentWritesOk_.add(nowMs());
+            }
+        }
         // A status queued before this decision must take effect before timeout or idle release.
         xSemaphoreTake(packetMutex_, portMAX_DELAY);
         applyQueuedPackets(bridge);
+        if (rssiSample) {
+            bridge.sampleR2Rssi(*rssiSample);
+        }
         const auto stamp = captureTimestamp();
+        const auto lastStatus = lastStatusAt_;
+        const auto before = bridge.snapshot();
         const auto action = bridge.onPollResult(stamp.uptimeMs, success);
         xSemaphoreGive(packetMutex_);
+        if (action == Action::ReleaseForR2Drop && !dropLogged_) {
+            logDrop(stamp.uptimeMs, success, lastStatus, before, subscribed);
+        }
         recordWorkoutEvents(bridge, stamp);
         return action;
     }
@@ -340,6 +461,7 @@ public:
         scanResult_ = ScanResult::Pending;
         tryNextCandidate_ = false;
         candidates_ = {};
+        probeAddress_.reset();
         if (stage_ == Stage::Idle || stage_ == Stage::Closing) {
             return;
         }
@@ -349,7 +471,7 @@ public:
     }
 
 private:
-    enum class Stage { Idle, Scanning, Connecting, Discovering, Ready, Closing };
+    enum class Stage { Idle, Scanning, Connecting, Discovering, Ready, DropProbe, Closing };
     enum class ConnectionEvent { None, Connected, Ended };
     struct ConnectionUpdate {
         uint32_t attempt;
@@ -363,6 +485,27 @@ private:
         Timestamp stamp;
         uint8_t bytes[kStatusSize];
     };
+
+    void logDrop(TimeMs now, bool timeout, std::optional<TimeMs> lastStatus, const Snapshot& before, bool subscribed) {
+        dropLogged_ = true;
+        droppedAddress_ = candidate_.address;
+        const int gapReason = disconnectReason_.load();
+        const int64_t statusAge = lastStatus ? static_cast<int64_t>(now - *lastStatus) : -1;
+        int64_t httpAge = -1;
+        if (httpRequests.load()) {
+            const auto lastRequest = lastHttpMs.load();
+            httpAge = static_cast<uint32_t>(nowMs() - lastRequest);
+        }
+        logPromptly("R2 %s gap_reason=%d tx/ok/rx10=%u/%u/%u loop_ms=%llu adv=%d wifi=%d status_ms=%lld r2=%d "
+                    "watch=%d belt=%d kmh=%.1f http_ms=%lld http10=%u heap=%u min=%u",
+                    timeout ? "status_timeout" : "r2_drop", gapReason, recentPolls_.count(now),
+                    recentWritesOk_.count(now), recentStatus_.count(now),
+                    static_cast<unsigned long long>(std::exchange(maxLoopGap, 0)), advertising != nullptr, wifiRssi.load(),
+                    static_cast<long long>(statusAge), rssi_.value_or(0),
+                    subscribed, before.beltState ? static_cast<int>(*before.beltState) : -1, before.speedKmh,
+                    static_cast<long long>(httpAge), recentHttp.count(nowMs()),
+                    static_cast<unsigned>(esp_get_free_heap_size()), static_cast<unsigned>(esp_get_minimum_free_heap_size()));
+    }
 
     void applyQueuedPackets(Bridge& bridge) {
         Packet packet;
@@ -378,18 +521,15 @@ private:
         ++connects_;
         const ConnectionUpdate update{attempt_.load(), ConnectionEvent::Connected};
         xQueueOverwrite(connectionUpdates_, &update);
-        logEvent("R2 connected");
     }
     void onConnectFail(NimBLEClient*, int) override { deferEnded(); }
     void onDisconnect(NimBLEClient*, int reason) override {
         const bool dropped = closingAttempt_.load() != attempt_.load();
         if (dropped) {
+            disconnectReason_ = reason;
             ++drops_;
         }
         deferEnded();
-        if (dropped) {
-            logEvent("R2 dropped, reason=%d", reason);
-        }
     }
 
     void deferEnded() {
@@ -434,20 +574,22 @@ private:
             candidate_ = std::move(*next);
             connectCandidate();
         } else {
-            fail("R2 not found (KS Fit connected or treadmill off?)");
+            fail("no matching treadmill (KS Fit connected or treadmill off?)");
         }
     }
 
     void connectCandidate() {
         const auto address = candidateAddress();
-        const auto text = address.toString();
-        if (usingSavedAddress_) {
-            logEvent("R2 connecting to saved address %s", text.c_str());
-        } else {
-            logEvent("R2 trying candidate %s, RSSI=%d", text.c_str(), candidate_.rssi);
-        }
-        Serial.printf("R2 connecting to %s\n", text.c_str());
+        xSemaphoreTake(packetMutex_, portMAX_DELAY);
         xQueueReset(packetQueue_);
+        lastStatusAt_.reset();
+        recentStatus_.clear();
+        xSemaphoreGive(packetMutex_);
+        recentPolls_.clear();
+        recentWritesOk_.clear();
+        rssi_.reset();
+        dropLogged_ = false;
+        disconnectReason_ = 0;
         ++attempt_;
         connectDeadline_ = nowMs() + kConnectDeadlineMs;
         if (!client_->connect(address, true, true, false)) {
@@ -487,6 +629,10 @@ private:
             if (size == kStatusSize) {
                 xSemaphoreTake(packetMutex_, portMAX_DELAY);
                 Packet packet{captureTimestamp(), {}};
+                if (parseStatus(data, size)) {
+                    lastStatusAt_ = packet.stamp.uptimeMs;
+                    recentStatus_.add(packet.stamp.uptimeMs);
+                }
                 std::copy_n(data, size, packet.bytes);
                 if (xQueueSend(packetQueue_, &packet, 0) != pdTRUE) {
                     Packet oldest;
@@ -500,22 +646,58 @@ private:
     }
 
     void rejectAttempt(const char* reason) {
-        Serial.printf("R2 connection rejected: %s\n", reason);
         if (usingSavedAddress_) {
-            logEvent("R2 saved treadmill connection failed: %s", reason);
-            fail("R2 not found (saved treadmill unavailable)");
+            fail(reason);
         } else {
-            logEvent("R2 candidate %s rejected: %s", candidateAddress().toString().c_str(), reason);
             tryNextCandidate_ = true;
             stage_ = Stage::Closing;
         }
     }
 
     void fail(const char* message) {
-        Serial.println(message);
-        logEvent("%s", message);
+        ++searchFailures_;
+        const auto stamp = captureTimestamp();
+        if (++searchStreak_ == 1) {
+            searchStart_ = stamp;
+            lastSearchLog_ = stamp.uptimeMs;
+            logEvent("R2 not found: %s", message);
+        } else if (stamp.uptimeMs - lastSearchLog_ >= kSearchLogIntervalMs) {
+            lastSearchLog_ = stamp.uptimeMs;
+            char iso[26], since[32];
+            auto start = searchStart_;
+            if (!start.wallTime && stamp.wallTime) {
+                start.wallTime = stamp.wallTime - static_cast<std::time_t>((stamp.uptimeMs - start.uptimeMs) / 1000);
+            }
+            formatLocalTime(start, iso);
+            if (*iso) {
+                std::snprintf(since, sizeof(since), "%.5s", iso + 11);
+            } else {
+                std::snprintf(since, sizeof(since), "uptime %llu s",
+                              static_cast<unsigned long long>(searchStart_.uptimeMs / 1000));
+            }
+            logEvent("R2 still not found, %u attempts since %s", searchStreak_, since);
+        }
         close();
-        scanResult_ = ScanResult::Failed;
+        if (droppedAddress_) {
+            probeAddress_ = std::exchange(droppedAddress_, std::nullopt);
+            if (stage_ == Stage::Idle) {
+                startDropProbe();
+            }
+        } else {
+            scanResult_ = ScanResult::Failed;
+        }
+    }
+
+    void startDropProbe() {
+        scanEnded_ = false;
+        if (scanner_->start(kDropProbeMs, false, false)) {
+            scanPending_ = true;
+            stage_ = Stage::DropProbe;
+        } else {
+            probeAddress_.reset();
+            scanResult_ = ScanResult::Failed;
+            logEvent("R2 after drop: advertising scan could not start");
+        }
     }
 
     void finishClosing() {
@@ -526,6 +708,8 @@ private:
             stage_ = Stage::Idle;
             if (std::exchange(tryNextCandidate_, false)) {
                 connectNextCandidate();
+            } else if (probeAddress_) {
+                startDropProbe();
             }
         }
     }
@@ -545,6 +729,7 @@ private:
     std::atomic<uint32_t> closingAttempt_{0};
     std::atomic<unsigned> connects_{0};
     std::atomic<unsigned> drops_{0};
+    std::atomic<int> disconnectReason_{0};
     uint32_t endedAttempt_ = 0;      // Host task only.
     uint32_t cancelledAttempt_ = 0;  // Host task only.
     ble_npl_event endedEvent_{};
@@ -552,12 +737,25 @@ private:
     Stage stage_ = Stage::Idle;
     ScanResult scanResult_ = ScanResult::Pending;
     TimeMs connectDeadline_ = 0;
+    TimeMs nextRssi_ = 0;
+    std::optional<int> rssi_;
+    std::optional<TimeMs> lastStatusAt_;  // Under packetMutex_.
+    RecentEvents recentPolls_;
+    RecentEvents recentWritesOk_;
+    RecentEvents recentStatus_;
+    std::optional<TreadmillAddress> droppedAddress_;
+    std::optional<TreadmillAddress> probeAddress_;
+    unsigned searchFailures_ = 0;
+    unsigned searchStreak_ = 0;
+    Timestamp searchStart_{};
+    TimeMs lastSearchLog_ = 0;
     uint32_t searchRevision_ = 0;
     bool scanPending_ = false;
     bool attemptPending_ = false;
     bool discoveryPending_ = false;
     bool usingSavedAddress_ = false;
     bool tryNextCandidate_ = false;
+    bool dropLogged_ = false;
 };
 
 R2Link r2;
@@ -565,13 +763,15 @@ Bridge bridge;
 
 struct StatusReport {
     Snapshot bridge;
-    std::optional<WorkoutSummary> session;
+    std::optional<WorkoutRecord> session;
     unsigned subscribedHandles = 0;
     unsigned watchConnects = 0;
     unsigned watchDisconnects = 0;
     unsigned r2Connects = 0;
     unsigned r2Drops = 0;
     unsigned r2StatusTimeouts = 0;
+    unsigned r2SearchFailures = 0;
+    std::optional<int> r2Rssi;
 };
 static_assert(std::is_trivially_copyable_v<StatusReport>);
 
@@ -633,13 +833,13 @@ void releaseR2(WorkoutEnd reason) {
 }
 
 void runTick(bool subscribed) {
-    const auto timeouts = bridge.statusTimeouts();
+    const auto before = bridge.snapshot();
     const auto stamp = captureTimestamp();
     bridge.setKsFitRelease(ksFitReleaseEnabled());
     auto action = bridge.tick(stamp.uptimeMs, subscribed, r2.takeScanResult());
     recordWorkoutEvents(bridge, stamp);
     if (action == Action::Poll) {
-        action = r2.poll(bridge);
+        action = r2.poll(bridge, subscribed);
     }
     switch (action) {
         case Action::StartScan: r2.startScan(); break;
@@ -650,6 +850,7 @@ void runTick(bool subscribed) {
             break;
         case Action::ReleaseForWatch:
             Serial.println("R2 released (watch saved)");
+            r2.reportDisconnected(before, subscribed);
             releaseR2(WorkoutEnd::WatchLeft);
             break;
         case Action::ReleaseForIdle:
@@ -658,12 +859,7 @@ void runTick(bool subscribed) {
             break;
         case Action::ReleaseForR2Drop:
             Serial.println("R2 disconnected or status unavailable");
-            if (bridge.statusTimeouts() != timeouts) {
-                logEvent("R2 status timeout");
-                releaseR2(WorkoutEnd::StatusTimeout);
-            } else {
-                releaseR2(WorkoutEnd::R2Drop);
-            }
+            r2.close();
             break;
         case Action::None:
         case Action::Poll:
@@ -697,6 +893,11 @@ void sendStatus(WebServer& server) {
     }
     char littleFsFree[16];
     formatLittleFsFree(littleFsFree);
+    char boot[128], r2Rssi[16] = "null";
+    formatBootStatus(boot);
+    if (report.r2Rssi) {
+        std::snprintf(r2Rssi, sizeof(r2Rssi), "%d", *report.r2Rssi);
+    }
 
     char belt[5] = "null";
     if (report.bridge.beltState) {
@@ -704,25 +905,28 @@ void sendStatus(WebServer& server) {
     }
     char session[144] = "null";
     if (report.session) {
-        const auto& current = *report.session;
+        const auto& current = report.session->summary;
         std::snprintf(session, sizeof(session),
                       "{\"kind\":\"%s\",\"running_s\":%.3f,\"distance_m\":%.2f,\"steps\":%d}",
                       workoutKindName(current.kind), current.runningMs / 1000.0, current.distanceM, current.steps);
     }
-    char json[832];
+    char json[1024];
     std::snprintf(json, sizeof(json),
                   "{\"uptime_ms\":%llu,\"time\":%s,\"wifi_rssi\":%ld,"
                   "\"watch\":{\"subscribed\":%s,\"subscribed_handles\":%u},"
                   "\"r2_state\":\"%s\",\"belt_state\":%s,\"kmh\":%.1f,\"spm\":%d,\"spm_measured\":%d,\"steps\":%d,"
                   "\"watch_connects\":%u,\"watch_disconnects\":%u,\"r2_connects\":%u,"
                   "\"r2_drops\":%u,\"r2_status_timeouts\":%u,"
+                  "\"r2_search_failures\":%u,\"r2_rssi\":%s,\"heap_free\":%u,\"heap_min\":%u,\"boot\":%s,"
                   "\"firmware_build_time\":\"%s\",\"littlefs_free_bytes\":%s,"
                   "\"ksfit_release\":%s,\"session\":%s}",
                   static_cast<unsigned long long>(nowMs()), localTime, static_cast<long>(WiFi.RSSI()),
                   report.subscribedHandles ? "true" : "false", report.subscribedHandles,
                   r2Label(report.bridge.r2), belt, report.bridge.speedKmh, report.bridge.cadenceSpm, report.bridge.measuredCadenceSpm,
                   report.bridge.steps, report.watchConnects, report.watchDisconnects, report.r2Connects,
-                  report.r2Drops, report.r2StatusTimeouts, kFirmwareBuildTime, littleFsFree,
+                  report.r2Drops, report.r2StatusTimeouts, report.r2SearchFailures, r2Rssi,
+                  static_cast<unsigned>(esp_get_free_heap_size()), static_cast<unsigned>(esp_get_minimum_free_heap_size()),
+                  boot, kFirmwareBuildTime, littleFsFree,
                   ksFitReleaseEnabled() ? "true" : "false", session);
     server.send(200, "application/json", json);
 }
@@ -738,14 +942,17 @@ void onWifiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
         // Reason codes: 201 no AP found (wrong SSID or 5 GHz), 15/204 handshake failed (wrong password).
         static uint8_t lastReason = 0;
         const uint8_t reason = info.wifi_sta_disconnected.reason;
-        if (wifiUp.exchange(false) || reason != lastReason) {
+        const bool wasUp = wifiUp.exchange(false);
+        if (wasUp || reason != lastReason) {
+            wifiRssi = 0;
             Serial.printf("Wi-Fi disconnected, reason %u, last IP %s\n", reason, lastIp.toString().c_str());
+            logPromptly("Wi-Fi down, reason=%u, last IP %s", static_cast<unsigned>(reason), lastIp.toString().c_str());
         }
-        logEvent("Wi-Fi down, reason=%u, last IP %s", static_cast<unsigned>(reason), lastIp.toString().c_str());
         lastReason = reason;
     } else if (event == ARDUINO_EVENT_WIFI_STA_LOST_IP && wifiUp.exchange(false)) {
+        wifiRssi = 0;
         Serial.printf("Wi-Fi lost IP %s\n", lastIp.toString().c_str());
-        logEvent("Wi-Fi lost IP %s", lastIp.toString().c_str());
+        logPromptly("Wi-Fi lost IP %s", lastIp.toString().c_str());
     }
 }
 
@@ -803,6 +1010,12 @@ void finishFirmwareUpdate(WebServer& server) {
     ESP.restart();
 }
 
+void serviceBoardStorage() {
+    StatusReport report;
+    xQueuePeek(statusReports, &report, 0);
+    serviceTelemetry(report.session);
+}
+
 void wifiTask(void*) {
     mountTelemetry();
     WiFi.onEvent(onWifiEvent);
@@ -818,7 +1031,7 @@ void wifiTask(void*) {
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
     while (!wifiUp.load()) {
-        serviceTelemetry();
+        serviceBoardStorage();
         vTaskDelay(pdMS_TO_TICKS(100));
     }
 
@@ -836,7 +1049,15 @@ void wifiTask(void*) {
     }
 
     WebServer server(80);
+    server.addMiddleware([](WebServer&, Middleware::Callback next) {
+        const auto now = nowMs();
+        recentHttp.add(now);
+        lastHttpMs = static_cast<uint32_t>(now);
+        ++httpRequests;
+        return next();
+    });
     server.on("/status", HTTP_GET, [&server] { sendStatus(server); });
+    server.on("/boots", HTTP_GET, [&server] { sendBoots(server); });
     server.on("/settings", HTTP_POST, [&server] { changeSettings(server); });
     server.on("/workouts", HTTP_GET, [&server] { sendWorkouts(server); });
     server.on("/log", HTTP_GET, [&server] { sendLog(server); });
@@ -847,9 +1068,15 @@ void wifiTask(void*) {
     // firewall rule is needed. The upload blocks this task only; the BLE bridge keeps running in loop().
     server.on("/update", HTTP_POST, [&server] { finishFirmwareUpdate(server); }, [&server] { receiveFirmware(server); });
     server.begin();
+    TimeMs nextWifiRssi = 0;
     for (;;) {
-        serviceTelemetry();
+        serviceBoardStorage();
         if (wifiUp.load()) {
+            const auto now = nowMs();
+            if (now >= nextWifiRssi) {
+                wifiRssi = WiFi.RSSI();
+                nextWifiRssi = now + kTickIntervalMs;
+            }
             server.handleClient();
         }
         vTaskDelay(pdMS_TO_TICKS(20));
@@ -859,10 +1086,10 @@ void wifiTask(void*) {
 
 void setup() {
     Serial.begin(115200);
+    // Local time for log lines kept across a reset; NTP sets the same zone later.
+    setenv("TZ", kKyivTimezone, 1);
+    tzset();
     initTelemetry();
-    const auto resetReason = static_cast<unsigned>(esp_reset_reason());
-    logEvent("Boot, reset_reason=%u, build=%s", resetReason, kFirmwareBuildTime);
-    Serial.printf("Boot, reset_reason=%u, build=%s\n", resetReason, kFirmwareBuildTime);
     if (!r2.allocate() || !watchPeers.allocate()) {
         advertisingRetry.failed(nowMs(), false);
         Serial.println("Could not allocate BLE queues or discovery task");
@@ -875,7 +1102,12 @@ void setup() {
 }
 
 void loop() {
-    static TimeMs nextTick = nowMs();
+    const auto loopStart = nowMs();
+    static TimeMs previousLoop = loopStart;
+    maxLoopGap = std::max(maxLoopGap, loopStart - previousLoop);
+    previousLoop = loopStart;
+    updateUptimeHeartbeat(loopStart);
+    static TimeMs nextTick = loopStart;
     static bool previousSubscribed = false;
     const auto watch = watchPeers.state();
     const bool subscribed = watch == WatchState::Subscribed;
@@ -894,8 +1126,9 @@ void loop() {
         }
         const auto& status = bridge.snapshot();
         if (statusReports) {
-            const StatusReport report{status, bridge.session(nowMs()), watchPeers.subscribedHandles(), watchPeers.connects(),
-                                      watchPeers.disconnects(), r2.connects(), r2.drops(), bridge.statusTimeouts()};
+            const StatusReport report{status, openWorkout(bridge, captureTimestamp()), watchPeers.subscribedHandles(),
+                                      watchPeers.connects(), watchPeers.disconnects(), r2.connects(), r2.drops(),
+                                      bridge.statusTimeouts(), r2.searchFailures(), r2.rssi()};
             xQueueOverwrite(statusReports, &report);
         }
         char belt[4] = "-";
@@ -907,7 +1140,7 @@ void loop() {
                       status.speedKmh, status.cadenceSpm, status.steps, wifiUp.load() ? "up" : "down");
     }
     if (advertising) {
-        r2.service();
+        r2.service(bridge.snapshot(), subscribed);
     }
     delay(5);
 }

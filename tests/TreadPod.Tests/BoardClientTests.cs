@@ -1,4 +1,6 @@
 using System.Net;
+using TreadPod.App.Localization;
+using TreadPod.App.ViewModels;
 using TreadPod.Core.Board;
 using Xunit;
 
@@ -51,6 +53,8 @@ public sealed class BoardClientTests
         Assert.Equal(0L, status.R2StatusTimeouts);
         Assert.Null(status.Session);
         Assert.Null(status.KsFitRelease);
+        Assert.Null(status.Boot);
+        Assert.Null(status.R2Rssi);
 
         var workouts = Assert.IsAssignableFrom<IReadOnlyList<BoardWorkout>>(await board.GetWorkoutsAsync());
         Assert.Equal(3, workouts.Count);
@@ -64,11 +68,61 @@ public sealed class BoardClientTests
         Assert.Equal("walk", workouts[1].Kind);
         Assert.Null(workouts[2].StartTime);
         Assert.Null(workouts[2].AvgKmh);
+        Assert.Null(workouts[0].Resumes);
+        Assert.Null(workouts[0].GapS);
+        Assert.Null(workouts[0].MaxStatusGapMs);
+        Assert.Null(workouts[0].R2RssiMin);
+        Assert.Null(workouts[0].R2RssiAvg);
+        Assert.Null(workouts[0].HttpRequests);
 
         Assert.Equal(new BoardTreadmill("82:20:00:28:45:ab", "KS-SC-BLR2C"), await board.GetTreadmillAsync());
         Assert.Equal(
             new[] { "uptime_ms=52 Boot", "2026-11-28T20:14:50+02:00 R2 connected" },
             await board.GetLogAsync());
+    }
+
+    [Fact]
+    public async Task ParsesRebootAndOptionalLinkDiagnostics()
+    {
+        using var http = new HttpClient(new FakeBoardHandler(request => request.RequestUri!.AbsolutePath switch
+        {
+            "/status" => FakeBoardHandler.Ok("""
+                {"boot":{"count":12,"reset_reason":"brownout","previous_uptime_s":68288},"r2_rssi":-79}
+                """),
+            "/workouts" => FakeBoardHandler.Ok("""
+                [{"end_reason":"reboot","resumes":2,"gap_s":12.5,"max_status_gap_ms":3600,
+                  "r2_rssi_min":-83,"r2_rssi_avg":-78.5,"http_requests":674},
+                 {"end_reason":"future_reason","r2_rssi_min":null,"r2_rssi_avg":null}]
+                """),
+            _ => throw new InvalidOperationException()
+        }));
+        var board = new BoardClient(http, new Uri("http://treadpod.local"));
+
+        Assert.True(await board.PollStatusAsync());
+        Assert.Equal(new BoardBoot(12, "brownout", 68288), board.LastStatus!.Boot);
+        Assert.Equal(-79, board.LastStatus.R2Rssi);
+        var workouts = Assert.IsAssignableFrom<IReadOnlyList<BoardWorkout>>(await board.GetWorkoutsAsync());
+        Assert.Equal(2, workouts[0].Resumes);
+        Assert.Equal(12.5, workouts[0].GapS);
+        Assert.Equal(3600L, workouts[0].MaxStatusGapMs);
+        Assert.Equal(-83, workouts[0].R2RssiMin);
+        Assert.Equal(-78.5, workouts[0].R2RssiAvg);
+        Assert.Equal(674L, workouts[0].HttpRequests);
+        Assert.Equal("reboot", workouts[0].EndReason);
+        Assert.Equal("board restarted", UiStrings.En.LocalizeBoardEndReason(workouts[0].EndReason));
+        Assert.Equal("перезавантаження плати", UiStrings.Uk.LocalizeBoardEndReason(workouts[0].EndReason));
+        Assert.Equal("future_reason", UiStrings.En.LocalizeBoardEndReason(workouts[1].EndReason));
+        Assert.Null(workouts[1].R2RssiMin);
+        Assert.Null(workouts[1].R2RssiAvg);
+
+        var english = new MainViewModel(initialLanguage: AppLanguage.En);
+        english.SetBoardWorkouts(workouts);
+        Assert.Equal("board restarted · 2 drops, 12.5 s without link", english.Sessions[0].EndReason);
+        Assert.Equal("future_reason", english.Sessions[1].EndReason);
+
+        var ukrainian = new MainViewModel(initialLanguage: AppLanguage.Uk);
+        ukrainian.SetBoardWorkouts(workouts);
+        Assert.Equal("перезавантаження плати · 2 обривів, 12,5 с без зв'язку", ukrainian.Sessions[0].EndReason);
     }
 
     [Fact]

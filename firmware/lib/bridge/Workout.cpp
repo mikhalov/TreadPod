@@ -38,6 +38,20 @@ void Workout::start(TimeMs now, const R2Status& status, int cadenceSpm, WorkoutK
     sample(now, status, cadenceSpm);
 }
 
+void Workout::sampleStatusGap(TimeMs gap) {
+    if (active_) {
+        summary_.maxStatusGapMs = std::max(summary_.maxStatusGapMs, gap);
+    }
+}
+
+void Workout::sampleR2Rssi(int rssi) {
+    if (active_) {
+        summary_.r2RssiMin = summary_.r2RssiSamples ? std::min(summary_.r2RssiMin, rssi) : rssi;
+        summary_.r2RssiSum += rssi;
+        ++summary_.r2RssiSamples;
+    }
+}
+
 std::optional<WorkoutKind> Workout::kind() const {
     return active_ ? std::optional{summary_.kind} : std::nullopt;
 }
@@ -47,6 +61,7 @@ std::optional<WorkoutSummary> Workout::current(TimeMs now) const {
         return std::nullopt;
     }
     auto summary = summary_;
+    summary.endMs = now;
     integrate(summary, now);
     return summary;
 }
@@ -54,7 +69,6 @@ std::optional<WorkoutSummary> Workout::current(TimeMs now) const {
 std::optional<WorkoutSummary> Workout::finish(TimeMs now, WorkoutEnd reason) {
     auto summary = current(now);
     if (summary) {
-        summary->endMs = now;
         summary->reason = reason;
     }
     active_ = running_ = false;

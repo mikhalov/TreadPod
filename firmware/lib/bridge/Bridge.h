@@ -24,6 +24,7 @@ public:
     Action tick(TimeMs now, bool watchSubscribed, ScanResult scan = ScanResult::Pending);
     Action onPollResult(TimeMs now, bool success);
     std::optional<R2Status> onPacket(TimeMs now, const uint8_t* packet, std::size_t size);
+    void sampleR2Rssi(int rssi) { workout_.sampleR2Rssi(rssi); }
 
     const Snapshot& snapshot() const { return snapshot_; }
     uint32_t statusTimeouts() const { return statusTimeouts_; }
@@ -44,6 +45,7 @@ private:
     Workout workout_;
     std::optional<WorkoutSummary> finishedWorkout_;
     std::optional<R2Status> lastPacket_;
+    std::optional<TimeMs> lastStatusPacket_;
     std::optional<TimeMs> lastWatchSeen_;
     std::optional<TimeMs> idleSince_;
     std::optional<TimeMs> beltStoppedSince_;

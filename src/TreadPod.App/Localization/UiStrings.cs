@@ -118,6 +118,7 @@ public sealed class UiStrings
     public required string SignalUnit { get; init; }
     public required string BoardWorkoutUptimeFormat { get; init; }
     public required string BoardWorkoutStepsFormat { get; init; }
+    public required string BoardWorkoutDropsFormat { get; init; }
     public required string BoardAverageFormat { get; init; }
     public required string BoardWorkoutWalk { get; init; }
     public required string BoardWorkoutRun { get; init; }
@@ -126,6 +127,7 @@ public sealed class UiStrings
     public required string BoardReasonBeltIdle { get; init; }
     public required string BoardReasonR2Drop { get; init; }
     public required string BoardReasonStatusTimeout { get; init; }
+    public required string BoardReasonReboot { get; init; }
 
     public required string ReasonWatchSaved { get; init; }
     public required string ReasonBeltIdle { get; init; }
@@ -152,6 +154,7 @@ public sealed class UiStrings
         "belt_idle" => BoardReasonBeltIdle,
         "r2_drop" => BoardReasonR2Drop,
         "status_timeout" => BoardReasonStatusTimeout,
+        "reboot" => BoardReasonReboot,
         _ => reason
     };
 
@@ -275,6 +278,7 @@ public sealed class UiStrings
         SignalUnit = "dBm",
         BoardWorkoutUptimeFormat = "Uptime {0:0.###} s",
         BoardWorkoutStepsFormat = "{0} steps",
+        BoardWorkoutDropsFormat = "{0} drops, {1} s without link",
         BoardAverageFormat = "Avg. {0}",
         BoardWorkoutWalk = "Walk",
         BoardWorkoutRun = "Run",
@@ -283,6 +287,7 @@ public sealed class UiStrings
         BoardReasonBeltIdle = "belt idle",
         BoardReasonR2Drop = "R2 disconnected",
         BoardReasonStatusTimeout = "R2 status timeout",
+        BoardReasonReboot = "board restarted",
 
         ReasonWatchSaved = "watch saved",
         ReasonBeltIdle = "3 min idle",
@@ -409,6 +414,7 @@ public sealed class UiStrings
         SignalUnit = "дБм",
         BoardWorkoutUptimeFormat = "Час роботи {0:0.###} с",
         BoardWorkoutStepsFormat = "{0} кроків",
+        BoardWorkoutDropsFormat = "{0} обривів, {1} с без зв'язку",
         BoardAverageFormat = "Сер. {0}",
         BoardWorkoutWalk = "Ходьба",
         BoardWorkoutRun = "Біг",
@@ -417,6 +423,7 @@ public sealed class UiStrings
         BoardReasonBeltIdle = "простій полотна",
         BoardReasonR2Drop = "доріжка відключилася",
         BoardReasonStatusTimeout = "тайм-аут стану R2",
+        BoardReasonReboot = "перезавантаження плати",
 
         ReasonWatchSaved = "годинник зберіг",
         ReasonBeltIdle = "простій 3 хв",

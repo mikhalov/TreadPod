@@ -246,7 +246,7 @@ py r2_probe.py                                  # raw read-only R2 status log
 
 TreadPod was built and tested for my own setup (**KingSmith R2 `KS-SC-BLR2C` + COROS PACE 4**, using both **ESP-WROOM-32** and **Windows 11**). The Bluetooth RSC (`0x1814`) foot-pod output is standard and may work with other watches that accept BLE foot pods, while the `FE00` WalkingPad protocol is shared across several KingSmith/WalkingPad models (`A1`, `C1`, `C2`, `P1`, `R1 Pro`, `R2`), though only the R2 has been physically tested here. Other hardware revisions or FTMS treadmills would need protocol adjustments.
 
-Feel free to fork and adapt it for your own setup, or open an [Issue](https://github.com/mikhalov/TreadPod/issues) or Pull Request to expand support for your treadmill, watch, or use case (a quick BLE service dump or `r2_probe.py` output is always helpful).
+Feel free to fork and adapt it for your own setup, submit a [compatibility report](https://github.com/mikhalov/TreadPod/issues/new?template=compatibility.yml), or open an [Issue](https://github.com/mikhalov/TreadPod/issues) or Pull Request to expand support for your treadmill, watch, or use case (a quick BLE service dump or `r2_probe.py` output is always helpful).
 
 > **Why not an Android app on your main phone?** Testing with nRF Connect showed that the COROS PACE 4 maintains only one BLE link per phone: opening the COROS companion app kicks off the foot pod and takes over the connection. A dedicated spare Android device without the COROS app avoids that conflict.
 

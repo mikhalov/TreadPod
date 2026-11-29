@@ -1,0 +1,49 @@
+name: Compatibility report
+description: Report whether TreadPod worked with your treadmill and watch
+title: "[Compatibility]: "
+labels: ["compatibility"]
+body:
+  - type: input
+    id: treadmill
+    attributes:
+      label: Treadmill model & BLE name
+      description: Model name and Bluetooth advertised name if known.
+      placeholder: WalkingPad R1 Pro / KS-AP-R1PRO
+    validations:
+      required: true
+  - type: input
+    id: watch
+    attributes:
+      label: Sports watch
+      description: Exact watch model and mode used (e.g. Indoor Run).
+      placeholder: COROS PACE 4 (Indoor Run)
+    validations:
+      required: true
+  - type: dropdown
+    id: bridge
+    attributes:
+      label: Bridge used
+      options:
+        - ESP32 board
+        - Windows PC app
+        - Python prototype (treadpod.py)
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: Result
+      options:
+        - Works (watch paired & pace updates with belt speed)
+        - Watch pairs, pace does not update
+        - Treadmill not detected / fails to connect
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Notes, BLE service dump, or logs
+      description: Anything helpful (especially if it didn't work — e.g. output from r2_probe.py, the Log tab, or /log).
+    validations:
+      required: false

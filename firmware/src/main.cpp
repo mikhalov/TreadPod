@@ -1,6 +1,6 @@
 #include <Arduino.h>
-#include <ArduinoOTA.h>
 #include <ESPmDNS.h>
+#include <HTTPUpdateServer.h>
 #include <NimBLEDevice.h>
 #include <WebServer.h>
 #include <WiFi.h>
@@ -781,16 +781,6 @@ void wifiTask(void*) {
         Serial.println("mDNS failed to start");
     }
 
-    // Wi-Fi firmware updates on port 3232. mDNS is already running above, so ArduinoOTA must not
-    // start its own. The upload blocks this task only; the BLE bridge keeps running in loop().
-    ArduinoOTA.setHostname(kHostname);
-    ArduinoOTA.setMdnsEnabled(false);
-    ArduinoOTA.setPassword(OTA_PASSWORD);
-    ArduinoOTA.onStart([] { logEvent("OTA update started"); });
-    ArduinoOTA.onEnd([] { logEvent("OTA update written, rebooting"); });
-    ArduinoOTA.onError([](ota_error_t error) { logEvent("OTA update failed, error=%u", static_cast<unsigned>(error)); });
-    ArduinoOTA.begin();
-
     WebServer server(80);
     server.on("/status", HTTP_GET, [&server] { sendStatus(server); });
     server.on("/settings", HTTP_POST, [&server] { changeSettings(server); });
@@ -798,12 +788,16 @@ void wifiTask(void*) {
     server.on("/log", HTTP_GET, [&server] { sendLog(server); });
     server.on("/treadmill", HTTP_GET, [&server] { sendTreadmill(server); });
     server.on("/treadmill/forget", HTTP_POST, [&server] { forgetTreadmill(server); });
+    // Wi-Fi firmware update: POST firmware.bin as form field "firmware" to /update (HTTP digest auth,
+    // user "treadpod", password from ota_secret.h). The PC connects to the board, so no PC firewall rule
+    // is needed. The upload blocks this task only; the BLE bridge keeps running in loop().
+    HTTPUpdateServer updater;
+    updater.setup(&server, "/update", "treadpod", OTA_PASSWORD);
     server.begin();
     for (;;) {
         serviceTelemetry();
         if (wifiUp.load()) {
             server.handleClient();
-            ArduinoOTA.handle();
         }
         vTaskDelay(pdMS_TO_TICKS(20));
     }

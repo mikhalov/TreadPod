@@ -1,6 +1,6 @@
 """PlatformIO post-script for env:esp32dev_ota: Wi-Fi firmware update over HTTP.
 
-POSTs firmware.bin to http://<host>/update on the board (HTTPUpdateServer, digest auth).
+POSTs firmware.bin (raw body) to http://<host>/update on the board (HTTP basic auth). Basic sends the password unencrypted, so use it on the home LAN only.
 The password comes from include/ota_secret.h (gitignored), never from platformio.ini.
 Host: TREADPOD_HOST environment variable, default treadpod.local.
 """
@@ -17,5 +17,5 @@ if not match:
 
 host = os.environ.get("TREADPOD_HOST") or "treadpod.local"
 env.Replace(  # noqa: F821
-    UPLOADCMD='curl --silent --show-error --fail-with-body --digest -u "treadpod:%s" '
-              '-F "firmware=@$SOURCE" "http://%s/update"' % (match.group(1), host))
+    UPLOADCMD='curl --silent --show-error --fail-with-body -u "treadpod:%s" '
+              '-H "Expect:" -H "Content-Type: application/octet-stream" --data-binary "@$SOURCE" "http://%s/update"' % (match.group(1), host))

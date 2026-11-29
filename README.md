@@ -74,6 +74,7 @@ The diagram shows the PC bridge. Both sources play two Bluetooth Low Energy role
 ```powershell
 cd firmware
 copy include\wifi_secrets.example.h include\wifi_secrets.h   # fill in SSID and password; the file is gitignored
+copy include\ota_secret.example.h include\ota_secret.h       # set a long random password for Wi-Fi updates; gitignored
 py -m pip install platformio
 py -m platformio test -e native     # bridge, protocol and workout tests on the PC (needs a MinGW g++)
 py -m platformio run -e esp32dev    # build
@@ -81,6 +82,14 @@ py -m platformio run -e esp32dev -t upload --upload-port COM3
 ```
 
 On boards where auto-reset into download mode fails (`Wrong boot mode 0x13`): hold **BOOT**, tap **EN**, release **BOOT**, then flash with `esptool --before no-reset` (bootloader `0x1000`, partitions `0x8000`, `boot_app0` `0xe000`, app `0x10000`). The partition table is `min_spiffs.csv` (1.9 MB app, ~128 KB LittleFS).
+
+**Wi-Fi update.** Once the board runs firmware with OTA support, flash it over Wi-Fi without a cable or buttons:
+
+```powershell
+py -m platformio run -e esp32dev_ota -t upload    # TREADPOD_HOST overrides treadpod.local
+```
+
+The PC POSTs `firmware.bin` to `/update` (HTTP basic auth, user `treadpod`, password from `ota_secret.h`). The PC connects to the board, so no firewall rule is needed. The board writes the image to the other app slot, answers `Update OK, rebooting` and restarts into it. The BLE bridge keeps running during the upload. Rejected and failed uploads appear in `/log`. Basic auth sends the password unencrypted, so use it on the home network only. `firmware_build_time` in `/status` changes only when `Telemetry.cpp` recompiles.
 
 ### HTTP API
 
@@ -92,6 +101,7 @@ On boards where auto-reset into download mode fails (`Wrong boot mode 0x13`): ho
 | `GET /log?lines=N` | Last debug log lines |
 | `GET /treadmill` | Saved treadmill address (or `null`) and last seen name |
 | `POST /treadmill/forget` | Forgets the saved treadmill; the next search finds it again |
+| `POST /update` | Firmware image as the raw body, basic auth; replies and reboots into it (see Wi-Fi update) |
 
 ---
 

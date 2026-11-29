@@ -1,6 +1,6 @@
 #include <Arduino.h>
 #include <ESPmDNS.h>
-#include <HTTPUpdateServer.h>
+#include <Update.h>
 #include <NimBLEDevice.h>
 #include <WebServer.h>
 #include <WiFi.h>
@@ -749,6 +749,60 @@ void onWifiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
     }
 }
 
+// Wi-Fi firmware update state; touched only by the Wi-Fi task.
+bool firmwareUploadAuthorized = false;
+String firmwareUploadError;
+
+void receiveFirmware(WebServer& server) {
+    if (!server.hasRaw()) {
+        return;
+    }
+    HTTPRaw& raw = server.raw();
+    if (raw.status == RAW_START) {
+        firmwareUploadAuthorized = server.authenticate("treadpod", OTA_PASSWORD);
+        firmwareUploadError = firmwareUploadAuthorized ? "" : "unauthorized";
+        const int length = server.clientContentLength();
+        logEvent("Firmware upload start, authorized=%d, bytes=%d", firmwareUploadAuthorized ? 1 : 0, length);
+        if (firmwareUploadAuthorized && (length <= 0 || !Update.begin(static_cast<size_t>(length), U_FLASH))) {
+            firmwareUploadError = length <= 0 ? "no Content-Length" : Update.errorString();
+        }
+    } else if (!firmwareUploadError.isEmpty()) {
+        return;
+    } else if (raw.status == RAW_WRITE) {
+        if (Update.write(raw.buf, raw.currentSize) != raw.currentSize) {
+            firmwareUploadError = Update.errorString();
+        }
+    } else if (raw.status == RAW_END) {
+        if (!Update.end(true)) {
+            firmwareUploadError = Update.errorString();
+        }
+    } else if (raw.status == RAW_ABORTED) {
+        Update.abort();
+        firmwareUploadError = "upload aborted";
+    }
+}
+
+void finishFirmwareUpdate(WebServer& server) {
+    if (!firmwareUploadAuthorized) {
+        logEvent("Firmware upload rejected: unauthorized");
+        server.requestAuthentication();
+        return;
+    }
+    if (!firmwareUploadError.isEmpty()) {
+        if (Update.isRunning()) {
+            Update.abort();
+        }
+        logEvent("Firmware upload failed: %s", firmwareUploadError.c_str());
+        server.send(500, "text/plain", "Update failed: " + firmwareUploadError + "\n");
+        firmwareUploadAuthorized = false;
+        return;
+    }
+    logEvent("Firmware upload written, rebooting");
+    server.send(200, "text/plain", "Update OK, rebooting\n");
+    delay(300);
+    ESP.restart();
+}
+
 void wifiTask(void*) {
     mountTelemetry();
     WiFi.onEvent(onWifiEvent);
@@ -788,11 +842,10 @@ void wifiTask(void*) {
     server.on("/log", HTTP_GET, [&server] { sendLog(server); });
     server.on("/treadmill", HTTP_GET, [&server] { sendTreadmill(server); });
     server.on("/treadmill/forget", HTTP_POST, [&server] { forgetTreadmill(server); });
-    // Wi-Fi firmware update: POST firmware.bin as form field "firmware" to /update (HTTP digest auth,
-    // user "treadpod", password from ota_secret.h). The PC connects to the board, so no PC firewall rule
-    // is needed. The upload blocks this task only; the BLE bridge keeps running in loop().
-    HTTPUpdateServer updater;
-    updater.setup(&server, "/update", "treadpod", OTA_PASSWORD);
+    // Wi-Fi firmware update: POST firmware.bin as the raw body (application/octet-stream) to /update,
+    // HTTP basic auth user "treadpod", password from ota_secret.h. The PC connects to the board, so no PC
+    // firewall rule is needed. The upload blocks this task only; the BLE bridge keeps running in loop().
+    server.on("/update", HTTP_POST, [&server] { finishFirmwareUpdate(server); }, [&server] { receiveFirmware(server); });
     server.begin();
     for (;;) {
         serviceTelemetry();

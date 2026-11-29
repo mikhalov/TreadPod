@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <ArduinoOTA.h>
 #include <ESPmDNS.h>
 #include <NimBLEDevice.h>
 #include <WebServer.h>
@@ -16,6 +17,7 @@
 
 #include <Bridge.h>
 #include "Telemetry.h"
+#include "ota_secret.h"
 #include "wifi_secrets.h"
 
 #include <algorithm>
@@ -779,6 +781,16 @@ void wifiTask(void*) {
         Serial.println("mDNS failed to start");
     }
 
+    // Wi-Fi firmware updates on port 3232. mDNS is already running above, so ArduinoOTA must not
+    // start its own. The upload blocks this task only; the BLE bridge keeps running in loop().
+    ArduinoOTA.setHostname(kHostname);
+    ArduinoOTA.setMdnsEnabled(false);
+    ArduinoOTA.setPassword(OTA_PASSWORD);
+    ArduinoOTA.onStart([] { logEvent("OTA update started"); });
+    ArduinoOTA.onEnd([] { logEvent("OTA update written, rebooting"); });
+    ArduinoOTA.onError([](ota_error_t error) { logEvent("OTA update failed, error=%u", static_cast<unsigned>(error)); });
+    ArduinoOTA.begin();
+
     WebServer server(80);
     server.on("/status", HTTP_GET, [&server] { sendStatus(server); });
     server.on("/settings", HTTP_POST, [&server] { changeSettings(server); });
@@ -791,6 +803,7 @@ void wifiTask(void*) {
         serviceTelemetry();
         if (wifiUp.load()) {
             server.handleClient();
+            ArduinoOTA.handle();
         }
         vTaskDelay(pdMS_TO_TICKS(20));
     }
@@ -809,7 +822,7 @@ void setup() {
     }
     // WebServer can wait on a slow client. Keep that work off the BLE bridge loop.
     statusReports = xQueueCreate(1, sizeof(StatusReport));
-    if (!statusReports || xTaskCreate(wifiTask, "Wi-Fi HTTP", 6144, nullptr, 1, nullptr) != pdPASS) {
+    if (!statusReports || xTaskCreate(wifiTask, "Wi-Fi HTTP", 8192, nullptr, 1, nullptr) != pdPASS) {
         Serial.println("Could not allocate Wi-Fi status queue or task");
     }
 }

@@ -20,6 +20,7 @@ Timestamp captureTimestamp();
 bool markTimeSynced();
 void formatLocalTime(Timestamp stamp, char (&iso)[26]); // Empty before NTP sync.
 const char* workoutEndName(WorkoutEnd reason);
+const char* workoutKindName(WorkoutKind kind);
 
 void initTelemetry();
 void logEvent(const char* format, ...) __attribute__((format(printf, 1, 2)));
@@ -35,6 +36,8 @@ TreadmillBinding treadmillBinding();
 void rememberTreadmill(const TreadmillCandidate& candidate, uint32_t searchRevision);
 void sendTreadmill(WebServer& server);
 void forgetTreadmill(WebServer& server);
+bool ksFitReleaseEnabled();
+void changeSettings(WebServer& server);
 
 // Only the Wi-Fi task mounts, reads, or writes LittleFS.
 void mountTelemetry();

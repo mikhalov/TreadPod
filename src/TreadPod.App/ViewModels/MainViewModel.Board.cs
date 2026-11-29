@@ -1,5 +1,7 @@
 using System.Globalization;
 using System.Windows.Input;
+using Avalonia;
+using Avalonia.Media;
 using TreadPod.App.Platform;
 using TreadPod.Core.Board;
 using TreadPod.Core.Bridge;
@@ -23,9 +25,12 @@ public sealed partial class MainViewModel
     private bool _isForgetConfirmOpen;
     private bool _forgetPending;
     private bool _forgetFailed;
+    private bool _ksFitReleasePending;
+    private bool _ksFitReleaseFailed;
 
     public event Func<SourceSettings, Task>? SourceChangeRequested;
     public event Action? ForgetTreadmillRequested;
+    public event Action<bool>? KsFitReleaseRequested;
 
     public ICommand SetPcBridgeCommand { get; }
     public ICommand SetBoardCommand { get; }
@@ -33,6 +38,7 @@ public sealed partial class MainViewModel
     public ICommand RequestForgetTreadmillCommand { get; }
     public ICommand CancelForgetTreadmillCommand { get; }
     public ICommand ConfirmForgetTreadmillCommand { get; }
+    public ICommand ToggleKsFitReleaseCommand { get; }
 
     public SourceSettings Source => _sourceSettings;
     public bool IsBoard => Source.Mode == SourceMode.Board;
@@ -97,6 +103,14 @@ public sealed partial class MainViewModel
         !string.IsNullOrWhiteSpace(_boardTreadmill?.Saved);
     public string ForgetButtonText => _forgetPending ? Text.BoardForgetting : Text.BoardForgetTreadmill;
     public bool ShowForgetError => _forgetFailed;
+    public bool IsKsFitReleaseEnabled => LiveBoardStatus?.KsFitRelease == true;
+    public bool CanToggleKsFitRelease => IsBoard && CanChangeSource && !_ksFitReleasePending &&
+        LiveBoardStatus?.KsFitRelease is not null;
+    public IBrush KsFitReleaseBrush => IsKsFitReleaseEnabled ? ToggleOnBg : ToggleOffBg;
+    public Thickness KsFitReleaseKnobMargin => IsKsFitReleaseEnabled ? new Thickness(16, 0, 0, 0) : new Thickness(0);
+    public bool ShowKsFitReleaseError => _ksFitReleaseFailed;
+    public bool ShowBoardSessionKind => IsBoard && LiveBoardStatus?.Session?.Kind is "walk" or "run";
+    public string BoardSessionKindText => Text.LocalizeBoardWorkoutKind(LiveBoardStatus?.Session?.Kind);
 
     public void ApplySourceSettings(SourceSettings source)
     {
@@ -121,11 +135,16 @@ public sealed partial class MainViewModel
         _boardUnreachable = false;
         _forgetPending = false;
         _forgetFailed = false;
+        _ksFitReleasePending = false;
+        _ksFitReleaseFailed = false;
         IsForgetConfirmOpen = false;
         _isLogCopied = false;
         OnPropertyChanged(nameof(CopyLogButtonText));
         OnPropertyChanged(nameof(ShowForgetError));
         NotifyTreadmillProperties();
+        NotifyKsFitReleaseProperties();
+        OnPropertyChanged(nameof(ShowBoardSessionKind));
+        OnPropertyChanged(nameof(BoardSessionKindText));
         _lastSnapshot = null;
         _lastSessions = [];
         _speedHistory.Clear();
@@ -219,6 +238,7 @@ public sealed partial class MainViewModel
     {
         OnPropertyChanged(nameof(CanChangeSource));
         OnPropertyChanged(nameof(CanForgetTreadmill));
+        OnPropertyChanged(nameof(CanToggleKsFitRelease));
     }
 
     private void NotifySourceError()
@@ -277,14 +297,16 @@ public sealed partial class MainViewModel
         PipeLabel = _boardUnreachable ? Text.BoardOffline : _lastBoardStatus is null ? Text.BoardConnecting : Text.BoardOnline;
         SpeedText = NumberWithUnit(_boardUnreachable ? 0 : _lastBoardStatus?.Kmh, "0.0", Text.SpeedUnit);
         CadenceText = NumberWithUnit(_boardUnreachable ? 0 : _lastBoardStatus?.SpmMeasured ?? _lastBoardStatus?.Spm, "0", Text.CadenceUnit);
-        StepsText = live?.Steps is { } steps ? FormatThousands(steps) : Unknown;
+        var session = live?.Session;
+        StepsText = (session?.Steps ?? live?.Steps) is { } steps ? FormatThousands(steps) : Unknown;
 
         var running = _currentPhase == BridgePhase.Running;
         var kmh = live?.Kmh ?? 0;
         PaceText = running ? HeroReadout(kmh) : Unknown;
         ShowLowSpeedPaceNote = running && kmh < 2.5;
-        // The board's /status has no belt time or distance, the workout summary has them.
-        TimeDistanceText = Unknown;
+        TimeDistanceText = session is { RunningS: { } seconds, DistanceM: { } meters }
+            ? FormatTimeDistance((int)seconds, meters / 1000)
+            : Unknown;
         if (running)
         {
             _speedHistory.Add(kmh);
@@ -306,6 +328,9 @@ public sealed partial class MainViewModel
         OnPropertyChanged(nameof(BoardR2DropsText));
         OnPropertyChanged(nameof(TrayTooltip));
         OnPropertyChanged(nameof(CanForgetTreadmill));
+        OnPropertyChanged(nameof(ShowBoardSessionKind));
+        OnPropertyChanged(nameof(BoardSessionKindText));
+        NotifyKsFitReleaseProperties();
         NotifyPhaseChanged(previousPhase);
         NotifyToastProperties();
     }
@@ -348,6 +373,33 @@ public sealed partial class MainViewModel
         OnPropertyChanged(nameof(ForgetButtonText));
     }
 
+    private void ToggleKsFitRelease()
+    {
+        if (CanToggleKsFitRelease && KsFitReleaseRequested is { } request)
+        {
+            _ksFitReleasePending = true;
+            _ksFitReleaseFailed = false;
+            NotifyKsFitReleaseProperties();
+            request(!IsKsFitReleaseEnabled);
+        }
+    }
+
+    public void CompleteKsFitRelease(bool saved)
+    {
+        _ksFitReleasePending = false;
+        _ksFitReleaseFailed = !saved;
+        NotifyKsFitReleaseProperties();
+    }
+
+    private void NotifyKsFitReleaseProperties()
+    {
+        OnPropertyChanged(nameof(IsKsFitReleaseEnabled));
+        OnPropertyChanged(nameof(CanToggleKsFitRelease));
+        OnPropertyChanged(nameof(KsFitReleaseBrush));
+        OnPropertyChanged(nameof(KsFitReleaseKnobMargin));
+        OnPropertyChanged(nameof(ShowKsFitReleaseError));
+    }
+
     public void SetBoardWorkouts(IReadOnlyList<BoardWorkout> workouts)
     {
         if (!_boardWorkouts.SequenceEqual(workouts))
@@ -371,7 +423,7 @@ public sealed partial class MainViewModel
             var steps = Format(Text.BoardWorkoutStepsFormat, workout.Steps is { } count ? FormatThousands(count) : Unknown);
             Sessions.Add(new SessionItemViewModel(
                 title,
-                $"{duration} · {steps}",
+                $"{Text.LocalizeBoardWorkoutKind(workout.Kind)} · {duration} · {steps}",
                 NumberWithUnit(workout.DistanceMIntegrated, "0.##", Text.MetersUnit),
                 Format(Text.BoardAverageFormat, NumberWithUnit(workout.AvgKmh, "0.##", Text.SpeedUnit)),
                 Text.LocalizeBoardEndReason(workout.EndReason) ?? Unknown));

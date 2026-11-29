@@ -306,7 +306,9 @@
                     </StackPanel>
                     <StackPanel Grid.Column="2" HorizontalAlignment="Center" Spacing="2">
                       <TextBlock Text="{Binding Text.TimeDistanceLabel}" FontSize="12" Foreground="#A1A1AA" HorizontalAlignment="Center" />
-                      <TextBlock Text="{Binding TimeDistanceText}" FontSize="13" FontWeight="SemiBold" Foreground="#F4F4F5" HorizontalAlignment="Center" />
+                      <TextBlock x:Name="TimeDistanceReadout" Text="{Binding TimeDistanceText}" FontSize="13" FontWeight="SemiBold" Foreground="#F4F4F5" HorizontalAlignment="Center" />
+                      <TextBlock x:Name="BoardSessionKindLabel" IsVisible="{Binding ShowBoardSessionKind}" Text="{Binding BoardSessionKindText}"
+                                 FontSize="12" Foreground="#A1A1AA" HorizontalAlignment="Center" />
                     </StackPanel>
                   </Grid>
                 </StackPanel>
@@ -518,6 +520,24 @@
                 </Grid>
                 <TextBlock Classes="board-detail" Foreground="#FDA4AF" IsVisible="{Binding ShowSourceError}"
                            Text="{Binding SourceErrorText}" />
+              </StackPanel>
+
+              <StackPanel IsVisible="{Binding IsBoard}" Spacing="4">
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                  <TextBlock Text="{Binding Text.BoardKsFitReleaseLabel}" FontSize="12" Foreground="#E4E4E7"
+                             VerticalAlignment="Center" TextWrapping="Wrap" />
+                  <Button x:Name="KsFitReleaseButton" Grid.Column="1"
+                          AutomationProperties.Name="{Binding Text.BoardKsFitReleaseLabel}"
+                          Command="{Binding ToggleKsFitReleaseCommand}" IsEnabled="{Binding CanToggleKsFitRelease}"
+                          Background="Transparent" BorderThickness="0" Padding="0" Cursor="Hand">
+                    <Border Width="36" Height="20" CornerRadius="10" Background="{Binding KsFitReleaseBrush}" Padding="2">
+                      <Ellipse Width="16" Height="16" Fill="#FFFFFF" HorizontalAlignment="Left"
+                               Margin="{Binding KsFitReleaseKnobMargin}" />
+                    </Border>
+                  </Button>
+                </Grid>
+                <TextBlock Classes="board-detail" Foreground="#FDA4AF" IsVisible="{Binding ShowKsFitReleaseError}"
+                           Text="{Binding Text.BoardKsFitReleaseFailed}" />
               </StackPanel>
 
               <Grid ColumnDefinitions="*,Auto">

@@ -42,7 +42,6 @@ constexpr TimeMs kTickIntervalMs = 1000;
 enum class WatchState { Disconnected, Connected, Subscribed };
 NimBLEAdvertising* advertising = nullptr;
 AdvertisingRetry advertisingRetry;
-bool advertisingStarted = false;
 
 class WatchPeers : public NimBLEServerCallbacks, public NimBLECharacteristicCallbacks {
 public:
@@ -161,6 +160,23 @@ private:
 
 WatchPeers watchPeers;
 
+void recordWorkoutEvents(Bridge& bridge, Timestamp stamp) {
+    static std::optional<Timestamp> start;
+    if (const auto summary = bridge.takeFinishedWorkout()) {
+        if (summary->shouldSave()) {
+            logEvent("Workout ended, kind=%s, reason=%s", workoutKindName(summary->kind), workoutEndName(summary->reason));
+            queueWorkout(*summary, start.value_or(Timestamp{summary->startMs, 0}), stamp);
+        } else {
+            logEvent("walk dropped, %llu s", static_cast<unsigned long long>(summary->runningMs / 1000));
+        }
+        start.reset();
+    }
+    if (const auto kind = bridge.sessionKind(); kind && !start) {
+        start = stamp;
+        logEvent("Workout started, kind=%s", workoutKindName(*kind));
+    }
+}
+
 class R2Link : private NimBLEScanCallbacks, private NimBLEClientCallbacks {
 public:
     bool allocate() {
@@ -193,7 +209,7 @@ public:
 
     void startScan() {
         if (stage_ != Stage::Idle) {
-            // The previous link is still closing. Let the bridge retry next tick.
+            // The previous link is still closing. Let the bridge retry.
             scanResult_ = ScanResult::Failed;
             return;
         }
@@ -299,13 +315,6 @@ public:
     unsigned connects() const { return connects_.load(); }
     unsigned drops() const { return drops_.load(); }
 
-    void finishWorkout(Timestamp end, WorkoutEnd reason) {
-        if (const auto summary = workout_.finish(end.uptimeMs, reason)) {
-            logEvent("Workout ended, reason=%s", workoutEndName(reason));
-            queueWorkout(*summary, workoutStart_, end);
-        }
-    }
-
     void drainPackets(Bridge& bridge) {
         xSemaphoreTake(packetMutex_, portMAX_DELAY);
         applyQueuedPackets(bridge);
@@ -318,8 +327,10 @@ public:
         // A status queued before this decision must take effect before timeout or idle release.
         xSemaphoreTake(packetMutex_, portMAX_DELAY);
         applyQueuedPackets(bridge);
-        const auto action = bridge.onPollResult(nowMs(), success);
+        const auto stamp = captureTimestamp();
+        const auto action = bridge.onPollResult(stamp.uptimeMs, success);
         xSemaphoreGive(packetMutex_);
+        recordWorkoutEvents(bridge, stamp);
         return action;
     }
 
@@ -354,10 +365,8 @@ private:
     void applyQueuedPackets(Bridge& bridge) {
         Packet packet;
         while (xQueueReceive(packetQueue_, &packet, 0) == pdTRUE) {
-            const auto status = bridge.onPacket(packet.stamp.uptimeMs, packet.bytes, sizeof(packet.bytes));
-            if (status && workout_.sample(packet.stamp.uptimeMs, *status, bridge.snapshot().cadenceSpm)) {
-                workoutStart_ = packet.stamp;
-                logEvent("Workout started");
+            if (bridge.onPacket(packet.stamp.uptimeMs, packet.bytes, sizeof(packet.bytes))) {
+                recordWorkoutEvents(bridge, packet.stamp);
             }
         }
     }
@@ -474,9 +483,9 @@ private:
         const bool subscribed = notify->subscribe(true, [this](NimBLERemoteCharacteristic*, uint8_t* data,
                                                                size_t size, bool) {
             if (size == kStatusSize) {
+                xSemaphoreTake(packetMutex_, portMAX_DELAY);
                 Packet packet{captureTimestamp(), {}};
                 std::copy_n(data, size, packet.bytes);
-                xSemaphoreTake(packetMutex_, portMAX_DELAY);
                 if (xQueueSend(packetQueue_, &packet, 0) != pdTRUE) {
                     Packet oldest;
                     xQueueReceive(packetQueue_, &oldest, 0);
@@ -547,8 +556,6 @@ private:
     bool discoveryPending_ = false;
     bool usingSavedAddress_ = false;
     bool tryNextCandidate_ = false;
-    Workout workout_;
-    Timestamp workoutStart_{};
 };
 
 R2Link r2;
@@ -556,6 +563,7 @@ Bridge bridge;
 
 struct StatusReport {
     Snapshot bridge;
+    std::optional<WorkoutSummary> session;
     unsigned subscribedHandles = 0;
     unsigned watchConnects = 0;
     unsigned watchDisconnects = 0;
@@ -595,7 +603,6 @@ void ensureAdvertising(TimeMs now, WatchState watch) {
         return;
     }
     if ((advertising || configureBle()) && advertising->start()) {
-        advertisingStarted = true;
         advertisingRetry.started();
         Serial.println("RSC 0x1814 advertising");
     } else {
@@ -619,15 +626,16 @@ void logWatchEvent(WatchState watch) {
 }
 
 void releaseR2(WorkoutEnd reason) {
-    const auto end = captureTimestamp();
     r2.close();
     logEvent("R2 released, reason=%s", workoutEndName(reason));
-    r2.finishWorkout(end, reason);
 }
 
-void runTick(TimeMs now, bool subscribed) {
+void runTick(bool subscribed) {
     const auto timeouts = bridge.statusTimeouts();
-    auto action = bridge.tick(now, subscribed, r2.takeScanResult());
+    const auto stamp = captureTimestamp();
+    bridge.setKsFitRelease(ksFitReleaseEnabled());
+    auto action = bridge.tick(stamp.uptimeMs, subscribed, r2.takeScanResult());
+    recordWorkoutEvents(bridge, stamp);
     if (action == Action::Poll) {
         action = r2.poll(bridge);
     }
@@ -692,19 +700,28 @@ void sendStatus(WebServer& server) {
     if (report.bridge.beltState) {
         std::snprintf(belt, sizeof(belt), "%u", static_cast<unsigned>(*report.bridge.beltState));
     }
-    char json[640];
+    char session[144] = "null";
+    if (report.session) {
+        const auto& current = *report.session;
+        std::snprintf(session, sizeof(session),
+                      "{\"kind\":\"%s\",\"running_s\":%.3f,\"distance_m\":%.2f,\"steps\":%d}",
+                      workoutKindName(current.kind), current.runningMs / 1000.0, current.distanceM, current.steps);
+    }
+    char json[832];
     std::snprintf(json, sizeof(json),
                   "{\"uptime_ms\":%llu,\"time\":%s,\"wifi_rssi\":%ld,"
                   "\"watch\":{\"subscribed\":%s,\"subscribed_handles\":%u},"
                   "\"r2_state\":\"%s\",\"belt_state\":%s,\"kmh\":%.1f,\"spm\":%d,\"spm_measured\":%d,\"steps\":%d,"
                   "\"watch_connects\":%u,\"watch_disconnects\":%u,\"r2_connects\":%u,"
                   "\"r2_drops\":%u,\"r2_status_timeouts\":%u,"
-                  "\"firmware_build_time\":\"%s\",\"littlefs_free_bytes\":%s}",
+                  "\"firmware_build_time\":\"%s\",\"littlefs_free_bytes\":%s,"
+                  "\"ksfit_release\":%s,\"session\":%s}",
                   static_cast<unsigned long long>(nowMs()), localTime, static_cast<long>(WiFi.RSSI()),
                   report.subscribedHandles ? "true" : "false", report.subscribedHandles,
                   r2Label(report.bridge.r2), belt, report.bridge.speedKmh, report.bridge.cadenceSpm, report.bridge.measuredCadenceSpm,
                   report.bridge.steps, report.watchConnects, report.watchDisconnects, report.r2Connects,
-                  report.r2Drops, report.r2StatusTimeouts, kFirmwareBuildTime, littleFsFree);
+                  report.r2Drops, report.r2StatusTimeouts, kFirmwareBuildTime, littleFsFree,
+                  ksFitReleaseEnabled() ? "true" : "false", session);
     server.send(200, "application/json", json);
 }
 
@@ -764,6 +781,7 @@ void wifiTask(void*) {
 
     WebServer server(80);
     server.on("/status", HTTP_GET, [&server] { sendStatus(server); });
+    server.on("/settings", HTTP_POST, [&server] { changeSettings(server); });
     server.on("/workouts", HTTP_GET, [&server] { sendWorkouts(server); });
     server.on("/log", HTTP_GET, [&server] { sendLog(server); });
     server.on("/treadmill", HTTP_GET, [&server] { sendTreadmill(server); });
@@ -804,19 +822,19 @@ void loop() {
     logWatchEvent(watch);
     ensureAdvertising(nowMs(), watch);
 
-    if (advertisingStarted) {
+    if (advertising) {
         r2.drainPackets(bridge);
     }
     const auto now = nowMs();
     if (now >= nextTick || subscribed != previousSubscribed) {
         nextTick = now + kTickIntervalMs;
         previousSubscribed = subscribed;
-        if (advertisingStarted) {
-            runTick(now, subscribed);
+        if (advertising) {
+            runTick(subscribed);
         }
         const auto& status = bridge.snapshot();
         if (statusReports) {
-            const StatusReport report{status, watchPeers.subscribedHandles(), watchPeers.connects(),
+            const StatusReport report{status, bridge.session(nowMs()), watchPeers.subscribedHandles(), watchPeers.connects(),
                                       watchPeers.disconnects(), r2.connects(), r2.drops(), bridge.statusTimeouts()};
             xQueueOverwrite(statusReports, &report);
         }
@@ -828,7 +846,7 @@ void loop() {
                       subscribed ? "on" : "off", r2Label(status.r2), belt,
                       status.speedKmh, status.cadenceSpm, status.steps, wifiUp.load() ? "up" : "down");
     }
-    if (advertisingStarted) {
+    if (advertising) {
         r2.service();
     }
     delay(5);

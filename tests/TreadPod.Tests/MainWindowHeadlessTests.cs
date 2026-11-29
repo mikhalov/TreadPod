@@ -36,7 +36,8 @@ public sealed class MainWindowHeadlessTests
             Assert.Equal(SourceSettings.Default, vm.Source);
             var forgetCalls = 0;
             var logCalls = 0;
-            var statusJson = BoardClientTests.StatusJson;
+            var statusJson = BoardClientTests.StatusWithSession;
+            var releaseCalls = 0;
             using var http = new HttpClient(new FakeBoardHandler(request =>
             {
                 Assert.Equal("192.168.0.64", request.RequestUri!.Host);
@@ -45,7 +46,12 @@ public sealed class MainWindowHeadlessTests
                     case "/status":
                         return FakeBoardHandler.Ok(statusJson);
                     case "/workouts":
-                        return FakeBoardHandler.Ok($"[{BoardClientTests.WorkoutJson}]");
+                        return FakeBoardHandler.Ok($"[{BoardClientTests.WalkJson},{BoardClientTests.WorkoutJson}]");
+                    case "/settings?ksfit_release=1":
+                        Assert.Equal(HttpMethod.Post, request.Method);
+                        releaseCalls++;
+                        statusJson = statusJson.Replace("\"ksfit_release\":false", "\"ksfit_release\":true");
+                        return new HttpResponseMessage(HttpStatusCode.NoContent);
                     case "/log?lines=200":
                         logCalls++;
                         return FakeBoardHandler.Ok("2026-11-28T20:14:50+02:00 R2 connected\n");
@@ -76,6 +82,8 @@ public sealed class MainWindowHeadlessTests
             try
             {
                 ClickControl(window, window.FindControl<Button>("MenuButton")!);
+                var ksFitRelease = window.FindControl<Button>("KsFitReleaseButton")!;
+                Assert.False(ksFitRelease.IsEffectivelyVisible);
                 window.FindControl<TextBox>("BoardHostInput")!.Text = "192.168.0.64";
                 ClickControl(window, window.FindControl<Button>("BoardSourceButton")!);
                 await WaitForUiAsync(() => vm.IsBoard && settings.LoadSource().Mode == SourceMode.Board);
@@ -86,6 +94,13 @@ public sealed class MainWindowHeadlessTests
                 Assert.Equal(AppLanguage.Uk, settings.LoadLanguage());
                 Assert.Equal(vm.Source, settings.LoadSource());
                 Assert.Equal("Плата: 192.168.0.64", window.FindControl<TextBlock>("SourceIndicatorText")!.Text);
+                await WaitForUiAsync(() => vm.CanToggleKsFitRelease);
+                Assert.False(vm.IsKsFitReleaseEnabled);
+                Assert.True(ksFitRelease.IsEffectivelyVisible);
+                ClickControl(window, ksFitRelease);
+                await WaitForUiAsync(() => vm.IsKsFitReleaseEnabled && vm.CanToggleKsFitRelease);
+                Assert.Equal(1, releaseCalls);
+                Assert.Equal("Ходьба", vm.BoardSessionKindText);
                 ClickControl(window, window.FindControl<Button>("LangEnButton")!);
                 ClickControl(window, window.FindControl<Button>("MenuButton")!);
                 await WaitForUiAsync(() => vm.CanForgetTreadmill);
@@ -96,6 +111,9 @@ public sealed class MainWindowHeadlessTests
                 Assert.Equal("0.5 km/h", vm.SpeedText);
                 Assert.Equal("0.5 km/h", window.FindControl<TextBlock>("PaceReadoutText")!.Text);
                 Assert.True(vm.ShowLowSpeedPaceNote);
+                Assert.Equal("02:05 · 0.15", window.FindControl<TextBlock>("TimeDistanceReadout")!.Text);
+                Assert.Equal("Walk", window.FindControl<TextBlock>("BoardSessionKindLabel")!.Text);
+                Assert.Equal("258", vm.StepsText);
                 SaveFrame(window, "05_board_running.png");
 
                 statusJson = BoardClientTests.StatusJson.Replace("\"streaming\"", "\"connected, belt idle\"").Replace("\"kmh\":0.5", "\"kmh\":0.0");
@@ -122,9 +140,11 @@ public sealed class MainWindowHeadlessTests
 
                 ClickControl(window, window.FindControl<Button>("TabHistoryButton")!);
                 await WaitForUiAsync(() => vm.HasSessions);
-                var workout = Assert.Single(vm.Sessions);
+                Assert.Equal(2, vm.Sessions.Count);
+                var workout = vm.Sessions[0];
                 Assert.Contains("20:14:56", workout.Title);
-                Assert.Equal("68.153 s · 94 steps", workout.Subtitle);
+                Assert.Equal("Walk · 68.153 s · 94 steps", workout.Subtitle);
+                Assert.StartsWith("Run · ", vm.Sessions[1].Subtitle);
                 Assert.Equal("55.32 m", workout.DistanceText);
                 Assert.Equal("Avg. 2.92 km/h", workout.RateText);
                 Assert.Equal("watch disconnected", workout.EndReason);

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Protocol.h"
+#include "Workout.h"
 
 namespace treadpod {
 
@@ -19,6 +19,8 @@ struct Snapshot {
 
 class Bridge {
 public:
+    explicit Bridge(bool ksFitRelease = false) : ksFitRelease_(ksFitRelease) {}
+    void setKsFitRelease(bool enabled);
     Action tick(TimeMs now, bool watchSubscribed, ScanResult scan = ScanResult::Pending);
     Action onPollResult(TimeMs now, bool success);
     std::optional<R2Status> onPacket(TimeMs now, const uint8_t* packet, std::size_t size);
@@ -26,18 +28,33 @@ public:
     const Snapshot& snapshot() const { return snapshot_; }
     uint32_t statusTimeouts() const { return statusTimeouts_; }
     Measurement measurement() const;
+    std::optional<WorkoutSummary> session(TimeMs now) const { return workout_.current(now); }
+    std::optional<WorkoutKind> sessionKind() const { return workout_.kind(); }
+    std::optional<WorkoutSummary> takeFinishedWorkout();
 
 private:
     bool r2Connected() const;
-    void release(bool blockWorkout);
+    void finishIdleWalk(TimeMs now);
+    void finishWorkout(TimeMs now, WorkoutEnd reason);
+    void release(TimeMs now, WorkoutEnd reason, bool blockWorkout);
+    void resetBackoff();
 
     Snapshot snapshot_;
     CadenceCalculator cadence_;
+    Workout workout_;
+    std::optional<WorkoutSummary> finishedWorkout_;
+    std::optional<R2Status> lastPacket_;
     std::optional<TimeMs> lastWatchSeen_;
     std::optional<TimeMs> idleSince_;
+    std::optional<TimeMs> beltStoppedSince_;
     TimeMs lastStatus_ = 0;
+    TimeMs nextSearch_ = 0;
+    TimeMs searchBackoff_ = 0;
     uint32_t statusTimeouts_ = 0;
     int lastNonZeroCadenceSpm_ = 0;
+    bool ksFitRelease_;
+    bool watchSubscribed_ = false;
+    bool watchPresent_ = false;
     bool ranOnThisConnection_ = false;
     bool releasedForWorkout_ = false;
 };

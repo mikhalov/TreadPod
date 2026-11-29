@@ -107,6 +107,8 @@ public sealed class UiStrings
     public required string BoardForgetting { get; init; }
     public required string BoardForgetConfirmMessage { get; init; }
     public required string BoardForgetFailed { get; init; }
+    public required string BoardKsFitReleaseLabel { get; init; }
+    public required string BoardKsFitReleaseFailed { get; init; }
     public required string BoardExitConfirmMessage { get; init; }
     public required string BoardHistoryEmpty { get; init; }
     public required string BoardLogEmpty { get; init; }
@@ -117,6 +119,9 @@ public sealed class UiStrings
     public required string BoardWorkoutUptimeFormat { get; init; }
     public required string BoardWorkoutStepsFormat { get; init; }
     public required string BoardAverageFormat { get; init; }
+    public required string BoardWorkoutWalk { get; init; }
+    public required string BoardWorkoutRun { get; init; }
+    public required string BoardReasonWatchJoined { get; init; }
     public required string BoardReasonWatchLeft { get; init; }
     public required string BoardReasonBeltIdle { get; init; }
     public required string BoardReasonR2Drop { get; init; }
@@ -138,8 +143,11 @@ public sealed class UiStrings
         _ => reason
     };
 
+    public string LocalizeBoardWorkoutKind(string? kind) => kind == "walk" ? BoardWorkoutWalk : BoardWorkoutRun;
+
     public string? LocalizeBoardEndReason(string? reason) => reason switch
     {
+        "watch_joined" => BoardReasonWatchJoined,
         "watch_left" => BoardReasonWatchLeft,
         "belt_idle" => BoardReasonBeltIdle,
         "r2_drop" => BoardReasonR2Drop,
@@ -256,6 +264,8 @@ public sealed class UiStrings
         BoardForgetting = "Forgetting…",
         BoardForgetConfirmMessage = "Forget the saved treadmill? The board will search for a treadmill on its next connection attempt.",
         BoardForgetFailed = "Could not forget the treadmill. Try again.",
+        BoardKsFitReleaseLabel = "Release the treadmill for KS Fit",
+        BoardKsFitReleaseFailed = "Could not update the board setting. Try again.",
         BoardExitConfirmMessage = "Quit TreadPod?",
         BoardHistoryEmpty = "No board workouts to show.",
         BoardLogEmpty = "No board log entries to show.",
@@ -266,6 +276,9 @@ public sealed class UiStrings
         BoardWorkoutUptimeFormat = "Uptime {0:0.###} s",
         BoardWorkoutStepsFormat = "{0} steps",
         BoardAverageFormat = "Avg. {0}",
+        BoardWorkoutWalk = "Walk",
+        BoardWorkoutRun = "Run",
+        BoardReasonWatchJoined = "watch connected",
         BoardReasonWatchLeft = "watch disconnected",
         BoardReasonBeltIdle = "belt idle",
         BoardReasonR2Drop = "R2 disconnected",
@@ -385,6 +398,8 @@ public sealed class UiStrings
         BoardForgetting = "Видалення…",
         BoardForgetConfirmMessage = "Забути збережену доріжку? Під час наступної спроби підключення плата заново шукатиме доріжку.",
         BoardForgetFailed = "Не вдалося забути доріжку. Спробуй ще раз.",
+        BoardKsFitReleaseLabel = "Звільняти доріжку для KS Fit",
+        BoardKsFitReleaseFailed = "Не вдалося змінити налаштування плати. Спробуй ще раз.",
         BoardExitConfirmMessage = "Вийти з TreadPod?",
         BoardHistoryEmpty = "Історія тренувань плати порожня.",
         BoardLogEmpty = "Лог плати порожній.",
@@ -395,6 +410,9 @@ public sealed class UiStrings
         BoardWorkoutUptimeFormat = "Час роботи {0:0.###} с",
         BoardWorkoutStepsFormat = "{0} кроків",
         BoardAverageFormat = "Сер. {0}",
+        BoardWorkoutWalk = "Ходьба",
+        BoardWorkoutRun = "Біг",
+        BoardReasonWatchJoined = "годинник підключився",
         BoardReasonWatchLeft = "годинник відключився",
         BoardReasonBeltIdle = "простій полотна",
         BoardReasonR2Drop = "доріжка відключилася",

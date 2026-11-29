@@ -25,9 +25,9 @@ void emit(Bridge& bridge, TimeMs now, uint8_t state, uint8_t speed, int steps) {
     bridge.onPacket(now, packet.data(), packet.size());
 }
 
-void connect(Bridge& bridge) {
-    TEST_ASSERT_TRUE(bridge.tick(0, true) == Action::StartScan);
-    TEST_ASSERT_TRUE(bridge.tick(1000, true, ScanResult::Connected) == Action::Poll);
+void connect(Bridge& bridge, bool subscribed = true) {
+    TEST_ASSERT_TRUE(bridge.tick(0, subscribed) == Action::StartScan);
+    TEST_ASSERT_TRUE(bridge.tick(1000, subscribed, ScanResult::Connected) == Action::Poll);
     TEST_ASSERT_TRUE(bridge.onPollResult(1000, true) == Action::None);
 }
 
@@ -147,7 +147,7 @@ void cadence_handles_window_gap_and_counter_reset() {
 }
 
 void subscription_starts_r2_and_running_updates_measurement() {
-    Bridge bridge;
+    Bridge bridge{true};
     TEST_ASSERT_TRUE(bridge.snapshot().r2 == R2State::WaitingForWatch);
     TEST_ASSERT_TRUE(bridge.tick(0, false) == Action::None);
     connect(bridge);
@@ -166,7 +166,7 @@ void subscription_starts_r2_and_running_updates_measurement() {
 }
 
 void short_watch_gap_keeps_r2_polling_until_grace_expires() {
-    Bridge bridge;
+    Bridge bridge{true};
     connect(bridge);
     emit(bridge, 1500, 1, 80, 1600);
     TEST_ASSERT_TRUE(bridge.tick(2000, true) == Action::Poll);
@@ -196,7 +196,7 @@ void short_watch_gap_keeps_r2_polling_until_grace_expires() {
 }
 
 void idle_release_requires_more_than_180_seconds_and_a_new_workout() {
-    Bridge bridge;
+    Bridge bridge{true};
     connect(bridge);
     emit(bridge, 1500, 1, 60, 300);
     TEST_ASSERT_TRUE(bridge.tick(2000, true) == Action::Poll);
@@ -219,7 +219,7 @@ void idle_release_requires_more_than_180_seconds_and_a_new_workout() {
 }
 
 void running_packet_before_idle_decision_prevents_release() {
-    Bridge bridge;
+    Bridge bridge{true};
     connect(bridge);
     emit(bridge, 1500, 1, 60, 10);
     emit(bridge, 2500, 0, 0, 10);
@@ -231,7 +231,7 @@ void running_packet_before_idle_decision_prevents_release() {
 }
 
 void no_idle_release_before_running_and_a_resume_resets_idle() {
-    Bridge bridge;
+    Bridge bridge{true};
     connect(bridge);
     emit(bridge, 2000, 0, 0, 0);
     emit(bridge, 182999, 0, 0, 0);
@@ -247,7 +247,7 @@ void no_idle_release_before_running_and_a_resume_resets_idle() {
 }
 
 void stall_and_unknown_state_keep_speed_and_last_cadence() {
-    Bridge bridge;
+    Bridge bridge{true};
     connect(bridge);
     emit(bridge, 1100, 1, 65, 100);
     emit(bridge, 6100, 1, 65, 114);
@@ -264,7 +264,7 @@ void stall_and_unknown_state_keep_speed_and_last_cadence() {
 }
 
 void non_running_states_zero_speed_and_cadence_and_hold_last_on_resume() {
-    Bridge bridge;
+    Bridge bridge{true};
     connect(bridge);
     emit(bridge, 1100, 1, 65, 100);
     emit(bridge, 6100, 1, 65, 114);
@@ -279,7 +279,7 @@ void non_running_states_zero_speed_and_cadence_and_hold_last_on_resume() {
 }
 
 void in_flight_scan_connects_during_watch_grace() {
-    Bridge bridge;
+    Bridge bridge{true};
     TEST_ASSERT_TRUE(bridge.tick(0, true) == Action::StartScan);
     TEST_ASSERT_TRUE(bridge.tick(1000, false) == Action::None);
     TEST_ASSERT_TRUE(bridge.snapshot().r2 == R2State::Scanning);
@@ -289,7 +289,7 @@ void in_flight_scan_connects_during_watch_grace() {
 }
 
 void in_flight_scan_is_cancelled_at_watch_grace_expiry() {
-    Bridge bridge;
+    Bridge bridge{true};
     TEST_ASSERT_TRUE(bridge.tick(0, true) == Action::StartScan);
     TEST_ASSERT_TRUE(bridge.tick(29999, false) == Action::None);
     TEST_ASSERT_TRUE(bridge.tick(30000, false, ScanResult::Connected) == Action::CancelScan);
@@ -299,7 +299,7 @@ void in_flight_scan_is_cancelled_at_watch_grace_expiry() {
 }
 
 void failed_scan_and_r2_drop_retry_only_when_subscribed() {
-    Bridge bridge;
+    Bridge bridge{true};
     TEST_ASSERT_TRUE(bridge.tick(0, true) == Action::StartScan);
     TEST_ASSERT_TRUE(bridge.tick(10000, false, ScanResult::Failed) == Action::None);
     TEST_ASSERT_TRUE(bridge.snapshot().r2 == R2State::NotFound);
@@ -318,7 +318,7 @@ void failed_scan_and_r2_drop_retry_only_when_subscribed() {
 }
 
 void no_first_status_times_out_ten_seconds_after_connection() {
-    Bridge bridge;
+    Bridge bridge{true};
     connect(bridge);
     TEST_ASSERT_TRUE(bridge.onPollResult(10999, true) == Action::None);
     TEST_ASSERT_EQUAL_UINT32(0, bridge.statusTimeouts());
@@ -327,7 +327,7 @@ void no_first_status_times_out_ten_seconds_after_connection() {
 }
 
 void valid_status_refreshes_timeout_and_silence_clears_speed() {
-    Bridge bridge;
+    Bridge bridge{true};
     connect(bridge);
     emit(bridge, 2000, 0, 0, 10);
     emit(bridge, 9000, 1, 60, 20);
@@ -349,6 +349,182 @@ void valid_status_refreshes_timeout_and_silence_clears_speed() {
     TEST_ASSERT_TRUE(bridge.onPollResult(31999, true) == Action::None);
     TEST_ASSERT_TRUE(bridge.onPollResult(32000, true) == Action::ReleaseForR2Drop);
     TEST_ASSERT_EQUAL_UINT32(2, bridge.statusTimeouts());
+}
+
+void records_a_walk_without_the_watch_at_the_minimum_running_time() {
+    Bridge bridge;
+    connect(bridge, false);
+    emit(bridge, 2000, 1, 36, 100);
+    emit(bridge, 122000, 1, 36, 215);
+    const auto live = bridge.session(122000);
+    TEST_ASSERT_TRUE(live.has_value());
+    TEST_ASSERT_TRUE(live->kind == WorkoutKind::Walk);
+    TEST_ASSERT_EQUAL_UINT64(kMinimumWalkRunningMs, live->runningMs);
+    TEST_ASSERT_DOUBLE_WITHIN(0.001, 120.0, live->distanceM);
+    TEST_ASSERT_EQUAL_INT(115, live->steps);
+    TEST_ASSERT_TRUE(bridge.onPollResult(122000, false) == Action::ReleaseForR2Drop);
+    TEST_ASSERT_FALSE(bridge.session(122000).has_value());
+    const auto walk = bridge.takeFinishedWorkout();
+    TEST_ASSERT_TRUE(walk.has_value());
+    TEST_ASSERT_TRUE(walk->shouldSave());
+    TEST_ASSERT_TRUE(walk->reason == WorkoutEnd::R2Drop);
+    TEST_ASSERT_FALSE(bridge.takeFinishedWorkout().has_value());
+    TEST_ASSERT_TRUE(bridge.tick(123000, false) == Action::StartScan);
+}
+
+void undersized_walk_is_marked_for_discard_on_status_timeout() {
+    Bridge bridge;
+    connect(bridge, false);
+    emit(bridge, 2000, 1, 36, 0);
+    emit(bridge, 111999, 1, 36, 110);
+    TEST_ASSERT_TRUE(bridge.onPollResult(121999, true) == Action::ReleaseForR2Drop);
+    const auto walk = bridge.takeFinishedWorkout();
+    TEST_ASSERT_TRUE(walk.has_value());
+    TEST_ASSERT_EQUAL_UINT64(kMinimumWalkRunningMs - 1, walk->runningMs);
+    TEST_ASSERT_TRUE(walk->kind == WorkoutKind::Walk);
+    TEST_ASSERT_FALSE(walk->shouldSave());
+    TEST_ASSERT_TRUE(walk->reason == WorkoutEnd::StatusTimeout);
+}
+
+void watch_splits_a_walk_into_a_run_then_a_new_walk_after_grace() {
+    Bridge bridge;
+    connect(bridge, false);
+    emit(bridge, 2000, 1, 36, 10);
+    emit(bridge, 122000, 1, 36, 130);
+    TEST_ASSERT_TRUE(bridge.tick(122000, true) == Action::Poll);
+    TEST_ASSERT_TRUE(bridge.onPollResult(122000, true) == Action::None);
+    const auto firstWalk = bridge.takeFinishedWorkout();
+    TEST_ASSERT_TRUE(firstWalk.has_value());
+    TEST_ASSERT_TRUE(firstWalk->kind == WorkoutKind::Walk);
+    TEST_ASSERT_TRUE(firstWalk->shouldSave());
+    TEST_ASSERT_TRUE(firstWalk->reason == WorkoutEnd::WatchJoined);
+    TEST_ASSERT_EQUAL_INT(120, firstWalk->steps);
+    TEST_ASSERT_TRUE(bridge.sessionKind() == WorkoutKind::Run);
+    TEST_ASSERT_EQUAL_INT(0, bridge.session(122000)->steps);
+
+    emit(bridge, 151999, 1, 72, 180);
+    TEST_ASSERT_TRUE(bridge.tick(151999, false) == Action::Poll);
+    TEST_ASSERT_TRUE(bridge.onPollResult(151999, true) == Action::None);
+    TEST_ASSERT_FALSE(bridge.takeFinishedWorkout().has_value());
+    TEST_ASSERT_TRUE(bridge.sessionKind() == WorkoutKind::Run);
+    TEST_ASSERT_TRUE(bridge.tick(152000, false) == Action::Poll);
+    TEST_ASSERT_TRUE(bridge.onPollResult(152000, true) == Action::None);
+    const auto run = bridge.takeFinishedWorkout();
+    TEST_ASSERT_TRUE(run.has_value());
+    TEST_ASSERT_TRUE(run->kind == WorkoutKind::Run);
+    TEST_ASSERT_TRUE(run->shouldSave());
+    TEST_ASSERT_TRUE(run->reason == WorkoutEnd::WatchLeft);
+    TEST_ASSERT_EQUAL_UINT64(30000, run->runningMs);
+    TEST_ASSERT_EQUAL_INT(50, run->steps);
+
+    emit(bridge, 153000, 1, 72, 182);
+    const auto newWalk = bridge.session(154000);
+    TEST_ASSERT_TRUE(newWalk.has_value());
+    TEST_ASSERT_TRUE(newWalk->kind == WorkoutKind::Walk);
+    TEST_ASSERT_EQUAL_UINT64(152000, newWalk->startMs);
+    TEST_ASSERT_EQUAL_UINT64(2000, newWalk->runningMs);
+    TEST_ASSERT_DOUBLE_WITHIN(0.001, 4.0, newWalk->distanceM);
+    TEST_ASSERT_EQUAL_INT(2, newWalk->steps);
+}
+
+void watch_starts_a_run_on_belt_motion_or_when_joining_a_paused_walk() {
+    Bridge bridge;
+    connect(bridge);
+    emit(bridge, 2000, 0, 0, 0);
+    TEST_ASSERT_FALSE(bridge.session(2000).has_value());
+    emit(bridge, 3000, 1, 36, 15);
+    TEST_ASSERT_TRUE(bridge.sessionKind() == WorkoutKind::Run);
+
+    Bridge paused;
+    connect(paused, false);
+    emit(paused, 2000, 1, 36, 0);
+    emit(paused, 3000, 0, 0, 2);
+    TEST_ASSERT_TRUE(paused.tick(4000, true) == Action::Poll);
+    TEST_ASSERT_TRUE(paused.onPollResult(4000, true) == Action::None);
+    const auto walk = paused.takeFinishedWorkout();
+    TEST_ASSERT_TRUE(walk.has_value());
+    TEST_ASSERT_FALSE(walk->shouldSave());
+    TEST_ASSERT_TRUE(paused.sessionKind() == WorkoutKind::Run);
+    TEST_ASSERT_EQUAL_UINT64(0, paused.session(5000)->runningMs);
+}
+
+void brief_stop_keeps_the_walk_and_three_minutes_idle_ends_it_without_release() {
+    Bridge bridge;
+    connect(bridge, false);
+    emit(bridge, 2000, 1, 36, 0);
+    emit(bridge, 62000, 0, 0, 60);
+    TEST_ASSERT_TRUE(bridge.onPollResult(62000, true) == Action::None);
+    emit(bridge, 64000, 1, 36, 60);
+    TEST_ASSERT_TRUE(bridge.onPollResult(64000, true) == Action::None);
+    TEST_ASSERT_FALSE(bridge.takeFinishedWorkout().has_value());
+    emit(bridge, 124000, 0, 0, 120);
+    TEST_ASSERT_TRUE(bridge.onPollResult(124000, true) == Action::None);
+    emit(bridge, 303999, 0, 0, 120);
+    TEST_ASSERT_TRUE(bridge.onPollResult(303999, true) == Action::None);
+    TEST_ASSERT_TRUE(bridge.sessionKind() == WorkoutKind::Walk);
+    TEST_ASSERT_TRUE(bridge.onPollResult(304000, true) == Action::None);
+    const auto walk = bridge.takeFinishedWorkout();
+    TEST_ASSERT_TRUE(walk.has_value());
+    TEST_ASSERT_EQUAL_UINT64(kMinimumWalkRunningMs, walk->runningMs);
+    TEST_ASSERT_TRUE(walk->shouldSave());
+    TEST_ASSERT_TRUE(walk->reason == WorkoutEnd::BeltIdle);
+    TEST_ASSERT_FALSE(bridge.session(304000).has_value());
+    TEST_ASSERT_TRUE(bridge.tick(305000, false) == Action::Poll);
+    TEST_ASSERT_TRUE(bridge.snapshot().r2 == R2State::ConnectedIdle);
+}
+
+void resuming_at_the_walk_idle_limit_starts_a_new_walk() {
+    Bridge bridge;
+    connect(bridge, false);
+    emit(bridge, 2000, 1, 36, 0);
+    emit(bridge, 122000, 0, 0, 120);
+    emit(bridge, 301999, 0, 0, 120);
+    TEST_ASSERT_TRUE(bridge.onPollResult(301999, true) == Action::None);
+    // The next status can arrive before the poll loop checks the idle deadline.
+    emit(bridge, 302000, 1, 36, 120);
+    const auto walk = bridge.takeFinishedWorkout();
+    TEST_ASSERT_TRUE(walk.has_value());
+    TEST_ASSERT_TRUE(walk->shouldSave());
+    TEST_ASSERT_TRUE(walk->reason == WorkoutEnd::BeltIdle);
+    const auto nextWalk = bridge.session(303000);
+    TEST_ASSERT_TRUE(nextWalk.has_value());
+    TEST_ASSERT_TRUE(nextWalk->kind == WorkoutKind::Walk);
+    TEST_ASSERT_EQUAL_UINT64(302000, nextWalk->startMs);
+}
+
+void release_setting_can_be_changed_while_connected_or_blocked() {
+    Bridge bridge;
+    connect(bridge);
+    emit(bridge, 2000, 1, 36, 0);
+    emit(bridge, 3000, 0, 0, 1);
+    TEST_ASSERT_TRUE(bridge.onPollResult(3000, true) == Action::None);
+    emit(bridge, 184000, 0, 0, 1);
+    TEST_ASSERT_TRUE(bridge.tick(184000, true) == Action::Poll);
+    TEST_ASSERT_TRUE(bridge.onPollResult(184000, true) == Action::None);
+    TEST_ASSERT_TRUE(bridge.sessionKind() == WorkoutKind::Run);
+    bridge.setKsFitRelease(true);
+    TEST_ASSERT_TRUE(bridge.onPollResult(184001, true) == Action::ReleaseForIdle);
+    TEST_ASSERT_TRUE(bridge.tick(185000, true) == Action::None);
+    bridge.setKsFitRelease(false);
+    TEST_ASSERT_TRUE(bridge.tick(186000, true) == Action::StartScan);
+}
+
+void failed_autonomous_searches_back_off_and_subscription_retries_immediately() {
+    Bridge bridge;
+    TEST_ASSERT_TRUE(bridge.tick(0, false) == Action::StartScan);
+    TimeMs now = 0;
+    for (const TimeMs backoff : {10000, 20000, 40000, 60000, 60000}) {
+        now += 1000;
+        TEST_ASSERT_TRUE(bridge.tick(now, false, ScanResult::Failed) == Action::None);
+        TEST_ASSERT_TRUE(bridge.tick(now + backoff - 1, false) == Action::None);
+        now += backoff;
+        TEST_ASSERT_TRUE(bridge.tick(now, false) == Action::StartScan);
+    }
+    TEST_ASSERT_TRUE(bridge.tick(now + 1000, false, ScanResult::Failed) == Action::None);
+    TEST_ASSERT_TRUE(bridge.tick(now + 1001, true) == Action::StartScan);
+    TEST_ASSERT_TRUE(bridge.tick(now + 2000, true, ScanResult::Failed) == Action::None);
+    TEST_ASSERT_TRUE(bridge.tick(now + 11999, true) == Action::None);
+    TEST_ASSERT_TRUE(bridge.tick(now + 12000, true) == Action::StartScan);
 }
 
 void advertising_retries_transient_failures_after_five_seconds() {
@@ -455,6 +631,14 @@ int main() {
     RUN_TEST(failed_scan_and_r2_drop_retry_only_when_subscribed);
     RUN_TEST(no_first_status_times_out_ten_seconds_after_connection);
     RUN_TEST(valid_status_refreshes_timeout_and_silence_clears_speed);
+    RUN_TEST(records_a_walk_without_the_watch_at_the_minimum_running_time);
+    RUN_TEST(undersized_walk_is_marked_for_discard_on_status_timeout);
+    RUN_TEST(watch_splits_a_walk_into_a_run_then_a_new_walk_after_grace);
+    RUN_TEST(watch_starts_a_run_on_belt_motion_or_when_joining_a_paused_walk);
+    RUN_TEST(brief_stop_keeps_the_walk_and_three_minutes_idle_ends_it_without_release);
+    RUN_TEST(resuming_at_the_walk_idle_limit_starts_a_new_walk);
+    RUN_TEST(release_setting_can_be_changed_while_connected_or_blocked);
+    RUN_TEST(failed_autonomous_searches_back_off_and_subscription_retries_immediately);
     RUN_TEST(advertising_retries_transient_failures_after_five_seconds);
     RUN_TEST(advertising_does_not_retry_permanent_failures);
     RUN_TEST(workout_integrates_running_intervals_and_weighted_averages);

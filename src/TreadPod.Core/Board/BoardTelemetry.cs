@@ -1,6 +1,10 @@
+using System.Text.Json.Serialization;
+
 namespace TreadPod.Core.Board;
 
 public sealed record BoardWatch(bool? Subscribed, int? SubscribedHandles);
+
+public sealed record BoardSession(string? Kind, double? RunningS, double? DistanceM, int? Steps);
 
 public sealed record BoardStatus(
     long? UptimeMs,
@@ -21,7 +25,9 @@ public sealed record BoardStatus(
     long? LittlefsFreeBytes,
     // Steps over the last 10 s; Spm is what the watch gets and is held through step-counter stalls.
     // Missing on firmware before 2026-11-28 evening.
-    int? SpmMeasured = null);
+    int? SpmMeasured = null,
+    BoardSession? Session = null,
+    [property: JsonPropertyName("ksfit_release")] bool? KsFitRelease = null);
 
 public sealed record BoardWorkout(
     DateTimeOffset? StartTime,
@@ -36,6 +42,7 @@ public sealed record BoardWorkout(
     double? AvgKmh,
     double? MaxKmh,
     double? AvgSpm,
-    string? EndReason);
+    string? EndReason,
+    string? Kind = "run");
 
 public sealed record BoardTreadmill(string? Saved, string? Name);

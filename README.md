@@ -2,7 +2,7 @@
 
 **Real treadmill speed on your COROS watch — zero manual pace fiddling, zero Strava duplicates.**
 
-Indoor runs on a watch usually force a single fixed speed you have to type in by hand. TreadPod turns an **ESP32 board** (recommended) or the Windows PC next to your **KingSmith R2** (`KS-SC-BLR2C`) into a silent Bluetooth foot pod for your **COROS PACE 4**, streaming real belt speed once a second. Because the watch itself records the workout, **COROS EvoLab**, automatic **COROS → Strava** sync, and **KS Fit** treadmill history all keep working untouched.
+Indoor runs on a watch usually force a single fixed speed you have to type in by hand. TreadPod turns an **ESP32 board** (recommended) or the Windows PC next to your **KingSmith R2** (`KS-SC-BLR2C`) into a Bluetooth foot pod for your **COROS PACE 4**, streaming real belt speed once a second. The board also logs walks and runs locally. The watch still records its own workouts for **COROS EvoLab** and **COROS → Strava** sync.
 
 Two ways to run the bridge:
 
@@ -46,28 +46,28 @@ flowchart LR
     R2 -. "after run, from<br/>treadmill memory" .-> K
 ```
 
-The diagram shows the PC bridge; the ESP32 board takes the PC's place with the same rules. The bridge plays two Bluetooth Low Energy roles at the same time:
+The diagram shows the PC bridge. Both sources play two Bluetooth Low Energy roles at the same time:
 
-- **Read-only treadmill client:** Connects to the R2 only when needed and sends a single status-poll frame once a second. Never sends start, pause, or speed commands, so the treadmill's own session memory stays intact for KS Fit.
-- **Standard RSC foot pod (`0x1814`):** Advertises continuously and pushes `0x2A53` speed + cadence notifications every second.
-- **Hands-off lifecycle:** Connects to the R2 when the watch opens *Indoor Run*, rides out the watch's ~15 s pre-start sensor reconnect (30 s grace window), and releases the R2 for KS Fit either **30 s after the watch saves the run** or **after 3 min of belt idle** (requiring a full 30 s watch exit before reconnecting for the next workout).
+- **Read-only treadmill client.** Polls the R2 once a second with a single read-only command, preserving the treadmill's session memory for KS Fit.
+- **Standard RSC foot pod (`0x1814`).** Advertises and sends `0x2A53` speed and cadence notifications while the watch is subscribed.
+- **Connection policy.** By default the board searches on its own and keeps the link until the R2 drops. The PC bridge connects for the watch, as does the board when **Release the treadmill for KS Fit** is enabled. In that mode the bridge releases the link after the watch's 30 s grace period or 3 min of belt idle. After an idle release, the watch must leave for 30 s before the next workout.
 
 ### What you still do by hand
 
-1. **PC bridge only, after restarting the app or rebooting Windows:** remove the old foot pod on the watch and add the new one (see [Why Windows forces re-pairing](#the-random-ble-address-limitation)). The ESP32 board keeps its address.
-2. **After a run (if you want KS Fit history):** open KS Fit, resume, and stop the treadmill so the R2 flushes its stored session.
+1. Use the treadmill remote to start, pause, and stop the belt. Open *Indoor Run* on the watch when you want a run.
+2. After restarting the PC bridge, remove the old foot pod on the watch and add the new one. [Why Windows forces re-pairing](#the-random-ble-address-limitation)
+3. For optional KS Fit history, enable **Release the treadmill for KS Fit** before the run if using the board. After release, open KS Fit, resume, and stop the belt so the R2 flushes its stored session.
 
 ---
 
 ## ESP32 board
 
-[firmware/](firmware/) is the same bridge as `BridgeEngine` on an ESP32 (Arduino framework, NimBLE-Arduino 2.x as BLE central and peripheral at once). Tested on an ESP-WROOM-32 with a CH340 USB chip; it runs from any USB charger or a power strip USB port.
+[firmware/](firmware/) runs the foot pod and workout logger on an ESP32 (Arduino and NimBLE). An ESP-WROOM-32 board can run from a USB charger.
 
 - **Static foot pod address:** the watch pairs once and reconnects after a board reset or power loss.
-- **Finds the treadmill without hardcoding:** tries devices named `KS…` or advertising `FE00`, strongest first, and accepts one only if `FE00` has notifying `FE01` and write-without-response `FE02` (the `KS-REMOTE-01` remote fails this). The accepted address is saved in NVS and used directly afterwards; `POST /treadmill/forget` clears it.
-- **Workouts and log on the board:** each workout (start/end time, running time, distance, avg/max speed, steps, avg cadence, end reason) is appended to LittleFS and survives reboots, plus a rotating debug log.
-- **Wi-Fi is optional:** the bridge works without it; with it the board syncs time over NTP (Europe/Kyiv) and serves a read-only HTTP API at `http://treadpod.local` (mDNS). Wi-Fi must be 2.4 GHz.
-- **Extra safety over the PC bridge:** no status from the treadmill for 10 s counts as a treadmill drop.
+- **Automatic search.** Uses the saved NVS address when available. Otherwise, it checks devices named `KS…` or advertising `FE00` for notifying `FE01` and write-without-response `FE02`. Failed searches back off from 10 to 60 s. A watch subscription triggers an immediate attempt.
+- **Local history.** Belt motion without the watch starts a walk. A watch subscription switches an open walk to a run. The run ends when the 30 s watch grace period expires, and continued belt motion starts a new walk. A treadmill drop, including 10 s without a status packet, ends the session. Three minutes of belt idle ends a walk. LittleFS stores every run and walks with at least 120 s of belt motion.
+- **Optional Wi-Fi.** 2.4 GHz Wi-Fi adds NTP time (Europe/Kyiv) and the API at `http://treadpod.local`. The KS Fit release setting is off by default and persists in NVS.
 
 ### Build and flash
 
@@ -75,7 +75,7 @@ The diagram shows the PC bridge; the ESP32 board takes the PC's place with the s
 cd firmware
 copy include\wifi_secrets.example.h include\wifi_secrets.h   # fill in SSID and password; the file is gitignored
 py -m pip install platformio
-py -m platformio test -e native     # 27 bridge, protocol and workout tests on the PC (needs a MinGW g++)
+py -m platformio test -e native     # bridge, protocol and workout tests on the PC (needs a MinGW g++)
 py -m platformio run -e esp32dev    # build
 py -m platformio run -e esp32dev -t upload --upload-port COM3
 ```
@@ -86,8 +86,9 @@ On boards where auto-reset into download mode fails (`Wrong boot mode 0x13`): ho
 
 | Request | Returns |
 |---|---|
-| `GET /status` | Watch subscription, treadmill state, belt state, `kmh`, `spm` (sent to the watch), `spm_measured` (steps over the last 10 s), steps, Wi-Fi RSSI, board time, drop and timeout counters |
-| `GET /workouts?limit=N` | Saved workouts, newest first |
+| `GET /status` | Watch, belt, speed, cadence, steps, Wi-Fi, time and drop counters. Includes `ksfit_release` (boolean) and `session` (`null` or an object with `kind`, `running_s`, `distance_m`, and `steps`). |
+| `GET /workouts?limit=N` | Saved workouts, newest first. `kind` is `walk` or `run`. The app reads older entries as runs. |
+| `POST /settings?ksfit_release=0\|1` | Saves the KS Fit release setting and returns 204. |
 | `GET /log?lines=N` | Last debug log lines |
 | `GET /treadmill` | Saved treadmill address (or `null`) and last seen name |
 | `POST /treadmill/forget` | Forgets the saved treadmill; the next search finds it again |

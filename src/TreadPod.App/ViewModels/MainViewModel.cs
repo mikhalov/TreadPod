@@ -163,6 +163,7 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
         });
         CancelForgetTreadmillCommand = new RelayCommand(() => IsForgetConfirmOpen = false);
         ConfirmForgetTreadmillCommand = new RelayCommand(ConfirmForgetTreadmill);
+        ToggleKsFitReleaseCommand = new RelayCommand(ToggleKsFitRelease);
         ApplySourceSettings(settingsStore?.LoadSource() ?? SourceSettings.Default);
     }
 
@@ -503,9 +504,7 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
         CadenceText = $"{snapshot.CadenceSpm} {Text.CadenceUnit}";
         StepsText = FormatThousands(snapshot.Steps);
 
-        var mm = snapshot.BeltTimeSeconds / 60;
-        var ss = snapshot.BeltTimeSeconds % 60;
-        TimeDistanceText = string.Create(CultureInfo.InvariantCulture, $"{mm:00}:{ss:00} · {snapshot.BeltDistanceKm:0.00}");
+        TimeDistanceText = FormatTimeDistance(snapshot.BeltTimeSeconds, snapshot.BeltDistanceKm);
 
         if (recordHistory)
         {
@@ -707,6 +706,9 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
         nfi.NumberGroupSeparator = " ";
         return value.ToString("N0", nfi);
     }
+
+    private static string FormatTimeDistance(int seconds, double distanceKm) =>
+        string.Create(CultureInfo.InvariantCulture, $"{seconds / 60:00}:{seconds % 60:00} · {distanceKm:0.00}");
 
     private bool SetField<T>(ref T field, T value, [CallerMemberName] string? propertyName = null)
     {

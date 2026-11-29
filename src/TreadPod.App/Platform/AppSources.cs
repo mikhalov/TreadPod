@@ -30,6 +30,7 @@ public sealed class AppSources : IAsyncDisposable
     private long _nextWorkoutsAt;
     private long _nextLogAt;
     private bool _forgetRequested;
+    private bool? _ksFitReleaseRequested;
 
     public AppSources(
         MainViewModel viewModel,
@@ -45,6 +46,7 @@ public sealed class AppSources : IAsyncDisposable
         _writeLog = writeLog;
         _viewModel.PropertyChanged += OnViewChanged;
         _viewModel.ForgetTreadmillRequested += RequestForget;
+        _viewModel.KsFitReleaseRequested += RequestKsFitRelease;
     }
 
     public async Task SwitchAsync(SourceSettings source)
@@ -156,6 +158,15 @@ public sealed class AppSources : IAsyncDisposable
         }
     }
 
+    private void RequestKsFitRelease(bool enabled)
+    {
+        if (_runningSource?.Mode == SourceMode.Board)
+        {
+            _ksFitReleaseRequested = enabled;
+            WakeBoard();
+        }
+    }
+
     private void WakeBoard()
     {
         if (_boardWake.CurrentCount == 0)
@@ -171,6 +182,15 @@ public sealed class AppSources : IAsyncDisposable
         long nextTreadmillAt = 0;
         while (!token.IsCancellationRequested)
         {
+            bool? releaseSaved = null;
+            if (_ksFitReleaseRequested is { } enabled)
+            {
+                _ksFitReleaseRequested = null;
+                releaseSaved = await board.SetKsFitReleaseAsync(enabled, token);
+                token.ThrowIfCancellationRequested();
+                nextStatusAt = 0;
+            }
+
             if (Environment.TickCount64 >= nextStatusAt)
             {
                 nextStatusAt = Environment.TickCount64 + 1_000;
@@ -178,6 +198,10 @@ public sealed class AppSources : IAsyncDisposable
                 await board.PollStatusAsync(token);
                 token.ThrowIfCancellationRequested();
                 _viewModel.ApplyBoardStatus(board.LastStatus, board.IsUnreachable);
+                if (releaseSaved is { } saved)
+                {
+                    _viewModel.CompleteKsFitRelease(saved);
+                }
                 if (board.LastStatus?.R2Connects != previous?.R2Connects ||
                     board.LastStatus?.UptimeMs < previous?.UptimeMs)
                 {
@@ -317,6 +341,7 @@ public sealed class AppSources : IAsyncDisposable
         Interlocked.Exchange(ref _resumeRequested, 0);
         _boardFeed = null;
         _forgetRequested = false;
+        _ksFitReleaseRequested = null;
     }
 
     public async ValueTask DisposeAsync()
@@ -332,6 +357,7 @@ public sealed class AppSources : IAsyncDisposable
         {
             _viewModel.PropertyChanged -= OnViewChanged;
             _viewModel.ForgetTreadmillRequested -= RequestForget;
+            _viewModel.KsFitReleaseRequested -= RequestKsFitRelease;
             await StopAsync();
             _boardWake.Dispose();
         }

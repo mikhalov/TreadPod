@@ -49,6 +49,10 @@ public sealed class BoardClient(HttpClient http, Uri address)
     public async Task<bool> ForgetTreadmillAsync(CancellationToken cancellationToken = default) =>
         await SendAsync(HttpMethod.Post, "/treadmill/forget", cancellationToken).ConfigureAwait(false) is not null;
 
+    public async Task<bool> SetKsFitReleaseAsync(bool enabled, CancellationToken cancellationToken = default) =>
+        await SendAsync(HttpMethod.Post, enabled ? "/settings?ksfit_release=1" : "/settings?ksfit_release=0",
+            cancellationToken).ConfigureAwait(false) is not null;
+
     private async Task<T?> GetJsonAsync<T>(string path, CancellationToken cancellationToken) where T : class
     {
         var body = await SendAsync(HttpMethod.Get, path, cancellationToken).ConfigureAwait(false);

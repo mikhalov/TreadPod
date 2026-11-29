@@ -63,11 +63,13 @@ TimeMs nextFlush = 0;
 TimeMs retryWorkoutAt = 0;
 
 constexpr char kTreadmillKey[] = "peer";
+constexpr char kKsFitReleaseKey[] = "ksfit_release";
 static_assert(sizeof(TreadmillAddress) == 7);
 Preferences treadmillPreferences;
 bool treadmillNvsReady = false;
 std::mutex treadmillMutex;
 TreadmillBinding treadmill;
+std::atomic<bool> ksFitRelease{false};
 
 uint64_t eventHead() {
     portENTER_CRITICAL(&eventLock);
@@ -184,10 +186,10 @@ bool appendWorkout(const PendingWorkout& workout) {
     }
     char line[448];
     const int length = std::snprintf(line, sizeof(line),
-        "{\"start_time\":%s,\"end_time\":%s,\"start_uptime_ms\":%llu,\"end_uptime_ms\":%llu,"
+        "{\"kind\":\"%s\",\"start_time\":%s,\"end_time\":%s,\"start_uptime_ms\":%llu,\"end_uptime_ms\":%llu,"
         "\"running_s\":%.3f,\"distance_m_integrated\":%.2f,\"r2_distance_raw\":%d,\"r2_time_s\":%d,"
         "\"steps\":%d,\"avg_kmh\":%.2f,\"max_kmh\":%.1f,\"avg_spm\":%.2f,\"end_reason\":\"%s\"}\n",
-        startJson, endJson, static_cast<unsigned long long>(summary.startMs),
+        workoutKindName(summary.kind), startJson, endJson, static_cast<unsigned long long>(summary.startMs),
         static_cast<unsigned long long>(summary.endMs), summary.runningMs / 1000.0, summary.distanceM,
         summary.r2DistanceRaw, summary.r2TimeS, summary.steps, summary.avgKmh(), summary.maxKmh,
         summary.avgSpm(), workoutEndName(summary.reason));
@@ -305,6 +307,7 @@ void formatLocalTime(Timestamp stamp, char (&iso)[26]) {
 
 const char* workoutEndName(WorkoutEnd reason) {
     switch (reason) {
+        case WorkoutEnd::WatchJoined: return "watch_joined";
         case WorkoutEnd::WatchLeft: return "watch_left";
         case WorkoutEnd::BeltIdle: return "belt_idle";
         case WorkoutEnd::R2Drop: return "r2_drop";
@@ -313,12 +316,19 @@ const char* workoutEndName(WorkoutEnd reason) {
     return "unknown";
 }
 
+const char* workoutKindName(WorkoutKind kind) {
+    return kind == WorkoutKind::Walk ? "walk" : "run";
+}
+
 void initTelemetry() {
     workoutQueue = xQueueCreateStatic(kWorkoutQueueSize, sizeof(PendingWorkout), workoutQueueData, &workoutQueueControl);
     treadmillNvsReady = treadmillPreferences.begin("treadmill");
     if (!treadmillNvsReady) {
         logEvent("R2 could not open treadmill NVS");
-    } else if (treadmillPreferences.isKey(kTreadmillKey)) {
+        return;
+    }
+    ksFitRelease = treadmillPreferences.getBool(kKsFitReleaseKey, false);
+    if (treadmillPreferences.isKey(kTreadmillKey)) {
         const auto size = treadmillPreferences.getBytesLength(kTreadmillKey);
         std::string record(size, '\0');
         TreadmillAddress address{};
@@ -330,6 +340,28 @@ void initTelemetry() {
             logEvent("R2 could not read saved treadmill from NVS");
         }
     }
+}
+
+bool ksFitReleaseEnabled() { return ksFitRelease.load(); }
+
+void changeSettings(WebServer& server) {
+    const auto value = server.arg(kKsFitReleaseKey);
+    if (value != "0" && value != "1") {
+        server.send(400, "text/plain", "ksfit_release must be 0 or 1");
+        return;
+    }
+    const bool enabled = value == "1";
+    bool saved;
+    {
+        const std::lock_guard<std::mutex> lock(treadmillMutex);
+        saved = treadmillNvsReady &&
+                (ksFitReleaseEnabled() == enabled || treadmillPreferences.putBool(kKsFitReleaseKey, enabled) == 1);
+        if (saved) {
+            ksFitRelease = enabled;
+        }
+    }
+    logEvent("HTTP POST /settings, ksfit_release=%s%s", value.c_str(), saved ? "" : ", NVS error");
+    server.send(saved ? 204 : 500);
 }
 
 TreadmillBinding treadmillBinding() {

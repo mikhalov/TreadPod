@@ -121,3 +121,30 @@ Why not `espota` (PlatformIO's built-in OTA): it makes the board connect back to
 - Only the Wi-Fi task touches LittleFS. Values shared between the BLE loop and the Wi-Fi task are atomics or go through the existing queues. `StatusReport` stays trivially copyable.
 - Do not add log flushing or other work to the `/update` path before the restart. It once broke the upload response (curl saw a reset connection).
 - Keep the watch protocol, the cadence hold rule, the single treadmill poll command, the 30 s watch grace and the 10 s status timeout unless the change is about them. The [field notes](../README.md#field-notes-protocol-quirks-we-hit) explain why each exists.
+
+## 10. Runtime details, diagnostics & HTTP API
+
+### Treadmill search, workouts & recovery
+
+- **Automatic search:** Uses the saved NVS address when available. Otherwise, it checks devices named `KS…` or advertising `FE00` for notifying `FE01` and write-without-response `FE02`. Failed searches back off from 10 to 60 s. A watch subscription triggers an immediate attempt. With a workout suspended, the board retries immediately and then every 10 s.
+- **Local history:** Belt motion without the watch starts a walk. A watch subscription switches an open walk to a run. The run ends when the 30 s watch grace period expires. Continued belt motion starts a new walk. Three minutes of belt idle ends a walk. LittleFS stores every run and walks with at least 120 s of belt motion.
+- **Treadmill drops:** An R2 drop or 10 s without a status packet suspends the open workout for up to 10 minutes. The first known belt status resumes it if R2 time fell by at most 30 s and distance by at most 30 m. Positive time, distance and step deltas from the R2 fill the gap. Watch rules apply again on resume. If the window expires or the counters restart, the workout keeps the original drop time and reason.
+- **Recovery:** The board saves an open workout to `/littlefs/open_workout.json` at the start, every 60 s, and when the kind changes. Suspended workouts stay open for checkpoints. At boot the board archives eligible checkpoints with `end_reason: "reboot"` and the checkpoint's end time. The checkpoint is removed after recovery or normal finish.
+
+### Debug log & R2 diagnostics
+
+- **Debug log:** The board keeps a 16 KB log and one rotated copy. Boot, R2 drops and timeouts, workout start and finish, and Wi-Fi down flush promptly. So do `Workout suspended` (reason), `Workout resumed` (gap and R2 deltas), and `Workout closed after drop` (window expired or counters restarted). Other lines can wait 30 s. On a soft reset, the board restores up to 20 valid recent lines from RTC memory.
+- **R2 diagnostics:** Failed searches log once, then at most every 30 min until the R2 is found. The first failed reconnect after a drop checks for the R2's advertisement. Drop lines include 10 s of poll attempts, writes accepted by NimBLE, status packets, and HTTP requests, plus loop timing, radio readings, belt state, and heap. The poll uses write without response.
+
+### HTTP API payload details
+
+| Request | Returns |
+|---|---|
+| `GET /status` | Watch, belt, speed, cadence, steps, Wi-Fi, time, and drop counters. Includes `ksfit_release`, `session` (`null` or `kind`, `running_s`, `distance_m`, `steps`, `suspended`), `boot` (`count`, `reset_reason`, `previous_uptime_s`), `heap_free`, `heap_min`, `r2_rssi` (dBm or `null`), and `r2_search_failures` since boot. The session's `suspended` flag is true while waiting for R2 status after a drop. |
+| `GET /boots` | Last 10 boots from NVS, newest first. Each has the same fields as `boot` plus `time`, filled in after NTP sync. Unknown previous uptime and wall time are `null`. |
+| `GET /workouts?limit=N` | Saved workouts, newest first. `kind` is `walk` or `run`. Recovered entries use `end_reason: "reboot"`. New records and checkpoints include `resumes` (resume count) and `gap_s` (total seconds across resumed gaps). Both are zero before a resume. Records also include `boot_count`, `max_status_gap_ms`, `r2_rssi_min`, `r2_rssi_avg` (both `null` without a reading), and `http_requests`. The app reads entries without a kind as runs. |
+| `POST /settings?ksfit_release=0\|1` | Saves the KS Fit release setting and returns 204. |
+| `GET /log?lines=N` | Last debug log lines, including the rotated segment and pending lines. |
+| `GET /treadmill` | Saved treadmill address (or `null`) and last seen name. |
+| `POST /treadmill/forget` | Forgets the saved treadmill; the next search finds it again. |
+| `POST /update` | Firmware image as the raw body, basic auth; replies and reboots into it (see section 6). |

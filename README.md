@@ -64,25 +64,20 @@ The diagram shows the PC bridge. Both sources play two Bluetooth Low Energy role
 
 ### Build and flash
 
+The step-by-step guide from a blank board is [firmware/FIRMWARE.md](firmware/FIRMWARE.md): tools, secrets, first USB flash, Wi-Fi updates, checks after a flash, and troubleshooting. In short:
+
 ```powershell
 cd firmware
-copy include\wifi_secrets.example.h include\wifi_secrets.h   # fill in SSID and password; the file is gitignored
-copy include\ota_secret.example.h include\ota_secret.h       # set a long random password for Wi-Fi updates; gitignored
+copy include\wifi_secrets.example.h include\wifi_secrets.h   # SSID and password; gitignored
+copy include\ota_secret.example.h include\ota_secret.h       # long random password for Wi-Fi updates; gitignored
 py -m pip install platformio
 py -m platformio test -e native     # bridge, protocol and workout tests on the PC (needs a MinGW g++)
 py -m platformio run -e esp32dev    # build
-py -m platformio run -e esp32dev -t upload --upload-port COM3
+py -m platformio run -e esp32dev -t upload --upload-port COM4   # first flash over USB
+py -m platformio run -e esp32dev_ota -t upload                  # every later update, over Wi-Fi
 ```
 
-On boards where auto-reset into download mode fails (`Wrong boot mode 0x13`): hold **BOOT**, tap **EN**, release **BOOT**, then flash with `esptool --before no-reset` (bootloader `0x1000`, partitions `0x8000`, `boot_app0` `0xe000`, app `0x10000`). The partition table is `min_spiffs.csv` (1.9 MB app, ~128 KB LittleFS).
-
-**Wi-Fi update.** Once the board runs firmware with OTA support, flash it over Wi-Fi without a cable or buttons:
-
-```powershell
-py -m platformio run -e esp32dev_ota -t upload    # TREADPOD_HOST overrides treadpod.local
-```
-
-The PC POSTs `firmware.bin` to `/update` (HTTP basic auth, user `treadpod`, password from `ota_secret.h`). The PC connects to the board, so no firewall rule is needed. The board writes the image to the other app slot, answers `Update OK, rebooting` and restarts into it. The BLE bridge keeps running during the upload. Rejected and failed uploads appear in `/log`. Basic auth sends the password unencrypted, so use it on the home network only. `firmware_build_time` in `/status` changes only when `Telemetry.cpp` recompiles.
+If the USB upload fails with `Wrong boot mode 0x13`, run `py tools\flash_usb.py COM4` and hold **BOOT**, tap **EN**, release **BOOT** when it asks. The Wi-Fi update POSTs `firmware.bin` to `/update` with basic auth (user `treadpod`, password from `ota_secret.h`). The board writes it to the other app slot, answers `Update OK, rebooting` and restarts into it. Update only when `/status` shows `"session":null`.
 
 ### HTTP API
 
@@ -236,7 +231,8 @@ py r2_probe.py                                  # raw read-only R2 status log
 
 | Path | Role |
 |---|---|
-| [firmware](firmware) | ESP32 bridge: `lib/bridge` (protocol, lifecycle, workout, treadmill choice; tested natively), `src/main.cpp` (NimBLE, Wi-Fi, HTTP), `src/Telemetry.cpp` (LittleFS workouts and log) |
+| [firmware](firmware) | ESP32 bridge: `lib/bridge` (protocol, lifecycle, workout, treadmill choice; tested natively), `src/main.cpp` (NimBLE, Wi-Fi, HTTP), `src/Telemetry.cpp` (LittleFS workouts and log), `tools/flash_usb.py` (manual BOOT+EN flash), `ota_upload.py` (Wi-Fi update), [FIRMWARE.md](firmware/FIRMWARE.md) (flashing guide) |
+| [.claude/skills/treadpod-firmware](.claude/skills/treadpod-firmware/SKILL.md) | Claude Code skill: firmware work rules for agents on top of FIRMWARE.md |
 | [src/TreadPod.Core](src/TreadPod.Core) | Pure C# protocol parsers (`R2Protocol`, `RscProtocol`), rolling `CadenceCalculator`, `BridgeEngine`, and the board HTTP client (`Board/`) |
 | [src/TreadPod.App](src/TreadPod.App) | Avalonia UI tray popover, source switching (`AppSources`), WinRT BLE client/server, autostart, sleep/wake monitor, and JSON session store |
 | [tests/TreadPod.Tests](tests/TreadPod.Tests) | xUnit protocol/bridge tests + `Avalonia.Headless.XUnit` click-through & screenshot tests |

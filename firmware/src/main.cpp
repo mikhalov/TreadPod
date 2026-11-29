@@ -215,20 +215,46 @@ private:
 WatchPeers watchPeers;
 
 std::optional<Timestamp> workoutStart;
+struct WorkoutDrop {
+    Timestamp stamp;
+    uint32_t requests;
+};
+std::optional<WorkoutDrop> workoutDrop;
 uint32_t httpAtWorkoutStart = 0;
 uint32_t workoutSequence = 0;
 
 void recordWorkoutEvents(Bridge& bridge, Timestamp stamp) {
     const auto requests = httpRequests.load();
+    if (const auto event = bridge.takeWorkoutLinkEvent()) {
+        switch (event->change) {
+            case WorkoutLinkChange::Suspended:
+                workoutDrop = WorkoutDrop{stamp, requests};
+                logPromptly("Workout suspended, reason=%s", workoutEndName(event->reason));
+                break;
+            case WorkoutLinkChange::Resumed:
+                workoutDrop.reset();
+                logPromptly("Workout resumed after %.3f s, +%d s +%d m from R2 counters",
+                            event->gap.elapsedMs / 1000.0, event->gap.runningS, event->gap.distanceM);
+                break;
+            case WorkoutLinkChange::WindowExpired:
+                logPromptly("Workout closed after drop: window expired");
+                break;
+            case WorkoutLinkChange::CountersRestarted:
+                logPromptly("Workout closed after drop: counters restarted");
+                break;
+        }
+    }
     if (auto summary = bridge.takeFinishedWorkout()) {
-        summary->httpRequests = requests - httpAtWorkoutStart;
-        queueWorkout({*summary, workoutStart.value_or(Timestamp{summary->startMs, 0}), stamp, workoutSequence});
+        const auto end = workoutDrop.value_or(WorkoutDrop{stamp, requests});
+        summary->httpRequests = end.requests - httpAtWorkoutStart;
+        queueWorkout({*summary, workoutStart.value_or(Timestamp{summary->startMs, 0}), end.stamp, workoutSequence});
         if (summary->shouldSave()) {
             logPromptly("Workout ended, kind=%s, reason=%s", workoutKindName(summary->kind), workoutEndName(summary->reason));
         } else {
             logPromptly("walk dropped, %llu s", static_cast<unsigned long long>(summary->runningMs / 1000));
         }
         workoutStart.reset();
+        workoutDrop.reset();
     }
     if (const auto kind = bridge.sessionKind(); kind && !workoutStart) {
         ++workoutSequence;
@@ -240,8 +266,9 @@ void recordWorkoutEvents(Bridge& bridge, Timestamp stamp) {
 
 std::optional<WorkoutRecord> openWorkout(const Bridge& bridge, Timestamp stamp) {
     if (auto current = bridge.session(stamp.uptimeMs)) {
-        current->httpRequests = httpRequests.load() - httpAtWorkoutStart;
-        return WorkoutRecord{*current, workoutStart.value_or(Timestamp{current->startMs, 0}), stamp, workoutSequence};
+        const auto end = workoutDrop.value_or(WorkoutDrop{stamp, httpRequests.load()});
+        current->httpRequests = end.requests - httpAtWorkoutStart;
+        return WorkoutRecord{*current, workoutStart.value_or(Timestamp{current->startMs, 0}), end.stamp, workoutSequence};
     }
     return std::nullopt;
 }
@@ -276,7 +303,11 @@ public:
         return true;
     }
 
-    void startScan() {
+    void startScan(bool resumeWorkout = false) {
+        if (resumeWorkout && stage_ == Stage::Closing) {
+            scanAfterClose_ = true;
+            return;
+        }
         if (stage_ != Stage::Idle) {
             // The previous link is still closing. Let the bridge retry.
             scanResult_ = ScanResult::Failed;
@@ -416,6 +447,10 @@ public:
     }
 
     void drainPackets(Bridge& bridge) {
+        const auto state = bridge.snapshot().r2;
+        if (bridge.sessionSuspended() && state != R2State::ConnectedIdle && state != R2State::Running) {
+            return; // Keep early notifications until the bridge accepts the connection.
+        }
         xSemaphoreTake(packetMutex_, portMAX_DELAY);
         applyQueuedPackets(bridge);
         xSemaphoreGive(packetMutex_);
@@ -459,6 +494,7 @@ public:
 
     void close() {
         scanResult_ = ScanResult::Pending;
+        scanAfterClose_ = false;
         tryNextCandidate_ = false;
         candidates_ = {};
         probeAddress_.reset();
@@ -710,6 +746,8 @@ private:
                 connectNextCandidate();
             } else if (probeAddress_) {
                 startDropProbe();
+            } else if (std::exchange(scanAfterClose_, false)) {
+                startScan();
             }
         }
     }
@@ -735,6 +773,7 @@ private:
     ble_npl_event endedEvent_{};
     ble_npl_event closeEvent_{};
     Stage stage_ = Stage::Idle;
+    bool scanAfterClose_ = false;
     ScanResult scanResult_ = ScanResult::Pending;
     TimeMs connectDeadline_ = 0;
     TimeMs nextRssi_ = 0;
@@ -772,6 +811,7 @@ struct StatusReport {
     unsigned r2StatusTimeouts = 0;
     unsigned r2SearchFailures = 0;
     std::optional<int> r2Rssi;
+    bool sessionSuspended = false;
 };
 static_assert(std::is_trivially_copyable_v<StatusReport>);
 
@@ -842,7 +882,7 @@ void runTick(bool subscribed) {
         action = r2.poll(bridge, subscribed);
     }
     switch (action) {
-        case Action::StartScan: r2.startScan(); break;
+        case Action::StartScan: r2.startScan(bridge.sessionSuspended()); break;
         case Action::CancelScan:
             Serial.println("R2 scan cancelled (watch absent)");
             r2.close();
@@ -860,6 +900,9 @@ void runTick(bool subscribed) {
         case Action::ReleaseForR2Drop:
             Serial.println("R2 disconnected or status unavailable");
             r2.close();
+            if (bridge.sessionSuspended() && bridge.tick(nowMs(), subscribed) == Action::StartScan) {
+                r2.startScan(true);
+            }
             break;
         case Action::None:
         case Action::Poll:
@@ -907,8 +950,9 @@ void sendStatus(WebServer& server) {
     if (report.session) {
         const auto& current = report.session->summary;
         std::snprintf(session, sizeof(session),
-                      "{\"kind\":\"%s\",\"running_s\":%.3f,\"distance_m\":%.2f,\"steps\":%d}",
-                      workoutKindName(current.kind), current.runningMs / 1000.0, current.distanceM, current.steps);
+                      "{\"kind\":\"%s\",\"running_s\":%.3f,\"distance_m\":%.2f,\"steps\":%d,\"suspended\":%s}",
+                      workoutKindName(current.kind), current.runningMs / 1000.0, current.distanceM, current.steps,
+                      report.sessionSuspended ? "true" : "false");
     }
     char json[1024];
     std::snprintf(json, sizeof(json),
@@ -1114,7 +1158,7 @@ void loop() {
     logWatchEvent(watch);
     ensureAdvertising(nowMs(), watch);
 
-    if (advertising) {
+    if (advertising && (!bridge.sessionSuspended() || subscribed == previousSubscribed)) {
         r2.drainPackets(bridge);
     }
     const auto now = nowMs();
@@ -1128,7 +1172,7 @@ void loop() {
         if (statusReports) {
             const StatusReport report{status, openWorkout(bridge, captureTimestamp()), watchPeers.subscribedHandles(),
                                       watchPeers.connects(), watchPeers.disconnects(), r2.connects(), r2.drops(),
-                                      bridge.statusTimeouts(), r2.searchFailures(), r2.rssi()};
+                                      bridge.statusTimeouts(), r2.searchFailures(), r2.rssi(), bridge.sessionSuspended()};
             xQueueOverwrite(statusReports, &report);
         }
         char belt[4] = "-";

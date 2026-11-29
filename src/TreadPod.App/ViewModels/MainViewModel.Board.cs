@@ -110,7 +110,9 @@ public sealed partial class MainViewModel
     public Thickness KsFitReleaseKnobMargin => IsKsFitReleaseEnabled ? new Thickness(16, 0, 0, 0) : new Thickness(0);
     public bool ShowKsFitReleaseError => _ksFitReleaseFailed;
     public bool ShowBoardSessionKind => IsBoard && LiveBoardStatus?.Session?.Kind is "walk" or "run";
-    public string BoardSessionKindText => Text.LocalizeBoardWorkoutKind(LiveBoardStatus?.Session?.Kind);
+    public bool ShowSuspendedBoardSession => ShowBoardSessionKind && LiveBoardStatus?.Session?.Suspended == true;
+    public string BoardSessionKindText => Text.LocalizeBoardWorkoutKind(LiveBoardStatus?.Session?.Kind) +
+        (ShowSuspendedBoardSession ? $" · {Text.BoardSessionLinkLost}" : "");
 
     public void ApplySourceSettings(SourceSettings source)
     {
@@ -144,6 +146,7 @@ public sealed partial class MainViewModel
         NotifyTreadmillProperties();
         NotifyKsFitReleaseProperties();
         OnPropertyChanged(nameof(ShowBoardSessionKind));
+        OnPropertyChanged(nameof(ShowSuspendedBoardSession));
         OnPropertyChanged(nameof(BoardSessionKindText));
         _lastSnapshot = null;
         _lastSessions = [];
@@ -329,6 +332,7 @@ public sealed partial class MainViewModel
         OnPropertyChanged(nameof(TrayTooltip));
         OnPropertyChanged(nameof(CanForgetTreadmill));
         OnPropertyChanged(nameof(ShowBoardSessionKind));
+        OnPropertyChanged(nameof(ShowSuspendedBoardSession));
         OnPropertyChanged(nameof(BoardSessionKindText));
         NotifyKsFitReleaseProperties();
         NotifyPhaseChanged(previousPhase);

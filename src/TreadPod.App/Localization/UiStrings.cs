@@ -122,6 +122,7 @@ public sealed class UiStrings
     public required string BoardAverageFormat { get; init; }
     public required string BoardWorkoutWalk { get; init; }
     public required string BoardWorkoutRun { get; init; }
+    public required string BoardSessionLinkLost { get; init; }
     public required string BoardReasonWatchJoined { get; init; }
     public required string BoardReasonWatchLeft { get; init; }
     public required string BoardReasonBeltIdle { get; init; }
@@ -282,6 +283,7 @@ public sealed class UiStrings
         BoardAverageFormat = "Avg. {0}",
         BoardWorkoutWalk = "Walk",
         BoardWorkoutRun = "Run",
+        BoardSessionLinkLost = "treadmill link lost",
         BoardReasonWatchJoined = "watch connected",
         BoardReasonWatchLeft = "watch disconnected",
         BoardReasonBeltIdle = "belt idle",
@@ -418,6 +420,7 @@ public sealed class UiStrings
         BoardAverageFormat = "Сер. {0}",
         BoardWorkoutWalk = "Ходьба",
         BoardWorkoutRun = "Біг",
+        BoardSessionLinkLost = "немає зв'язку з доріжкою",
         BoardReasonWatchJoined = "годинник підключився",
         BoardReasonWatchLeft = "годинник відключився",
         BoardReasonBeltIdle = "простій полотна",

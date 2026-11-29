@@ -116,8 +116,19 @@ public sealed class MainWindowHeadlessTests
                 Assert.Equal("258", vm.StepsText);
                 SaveFrame(window, "05_board_running.png");
 
+                statusJson = BoardClientTests.SuspendedStatusWithSession;
+                var suspendedSession = window.FindControl<TextBlock>("SuspendedBoardSessionLabel")!;
+                await WaitForUiAsync(() => suspendedSession.IsEffectivelyVisible);
+                Assert.Equal("Walk · treadmill link lost", suspendedSession.Text);
+                ClickControl(window, window.FindControl<Button>("MenuButton")!);
+                ClickControl(window, window.FindControl<Button>("LangUkButton")!);
+                Assert.Equal("Ходьба · немає зв'язку з доріжкою", suspendedSession.Text);
+                ClickControl(window, window.FindControl<Button>("LangEnButton")!);
+                ClickControl(window, window.FindControl<Button>("MenuButton")!);
+
                 statusJson = BoardClientTests.StatusJson.Replace("\"streaming\"", "\"connected, belt idle\"").Replace("\"kmh\":0.5", "\"kmh\":0.0");
-                await WaitForUiAsync(() => window.FindControl<Border>("BoardStatusPanel")!.IsVisible);
+                await WaitForUiAsync(() => !suspendedSession.IsEffectivelyVisible);
+                Assert.True(window.FindControl<Border>("BoardStatusPanel")!.IsVisible);
                 Assert.False(window.FindControl<Border>("RunningHeroPanel")!.IsVisible);
                 Assert.Equal("0.0 km/h", window.FindControl<TextBlock>("BoardSpeedText")!.Text);
                 Assert.Contains("82:20:00:28:45:ab", vm.BoardSavedTreadmillText);

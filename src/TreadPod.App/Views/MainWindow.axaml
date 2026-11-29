@@ -361,6 +361,8 @@
                     </StackPanel>
                   </Grid>
                   <Border Height="1" Background="#1AFFFFFF" Margin="0,2" />
+                  <TextBlock x:Name="SuspendedBoardSessionLabel" Classes="board-detail"
+                             IsVisible="{Binding ShowSuspendedBoardSession}" Text="{Binding BoardSessionKindText}" TextWrapping="Wrap" />
                   <TextBlock Classes="board-detail" Text="{Binding BoardBeltText}" />
                   <TextBlock Classes="board-detail" Text="{Binding BoardWifiText}" />
                   <TextBlock Classes="board-detail" Text="{Binding BoardTimeText}" />

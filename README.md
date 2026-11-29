@@ -12,20 +12,9 @@ Two ways to run the bridge:
 | PC must be on | No; the app only shows the board over Wi-Fi | Yes |
 | Hardware | ESP-WROOM-32 dev board + any USB power | PC Bluetooth adapter with BLE peripheral role |
 
-<table>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/screenshots/startup.png" width="310" alt="TreadPod tray popover after boot" /><br />
-      <sub><b>Waiting in the tray:</b> reminds you to re-pair once after boot, vanishes automatically when COROS connects.</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/screenshots/running.png" width="310" alt="TreadPod live run with pace and sparkline" /><br />
-      <sub><b>Live run:</b> pace-first HUD, speed sparkline, cadence, steps, and R2 distance.</sub>
-    </td>
-  </tr>
-</table>
+https://github.com/user-attachments/assets/377d5dba-282a-4d6e-974d-599f02aa4035
 
-> **Status (2026-11-28):** the ESP32 bridge is in daily use: 13.5 min run with Wi-Fi on, no drops, 1.06 km on the watch vs 1.08 km in KS Fit. The Windows app (**C# / .NET 8 + Avalonia UI**, **Velopack** installer) works either as the bridge itself or as a Wi-Fi monitor for the board; 35 app tests and 27 firmware tests pass. A full physical run on the C# PC bridge is still to do; its speed and cadence were verified with the Python prototype ([treadpod.py](treadpod.py)).
+> **Status (2026-11-28):** the ESP32 bridge is in daily use: 13.5 min run with Wi-Fi on, no drops, 1.06 km on the watch vs 1.08 km in KS Fit. The Windows app (**C# / .NET 8 + Avalonia UI**, **Velopack** installer) works either as the bridge itself or as a Wi-Fi monitor for the board; 35 app tests and 27 firmware tests pass. A full physical run on the C# PC bridge is still to do; its speed and cadence were verified with the Python prototype ([treadpod.py](treadpod.py)). Built and tested on KingSmith R2 + COROS PACE 4 — see [Other treadmills, watches & contributing](#other-treadmills-watches--contributing).
 
 ---
 
@@ -65,11 +54,12 @@ The diagram shows the PC bridge. Both sources play two Bluetooth Low Energy role
 [firmware/](firmware/) runs the foot pod and workout logger on an ESP32 (Arduino and NimBLE). An ESP-WROOM-32 board can run from a USB charger.
 
 - **Static foot pod address:** the watch pairs once and reconnects after a board reset or power loss.
-- **Automatic search.** Uses the saved NVS address when available. Otherwise, it checks devices named `KS…` or advertising `FE00` for notifying `FE01` and write-without-response `FE02`. Failed searches back off from 10 to 60 s. A watch subscription triggers an immediate attempt.
-- **Local history.** Belt motion without the watch starts a walk. A watch subscription switches an open walk to a run. The run ends when the 30 s watch grace period expires, and continued belt motion starts a new walk. A treadmill drop, including 10 s without a status packet, ends the session. Three minutes of belt idle ends a walk. LittleFS stores every run and walks with at least 120 s of belt motion.
-- **Recovery.** The board saves an open workout to `/littlefs/open_workout.json` at the start, every 60 s, and when the kind changes. At boot it archives eligible checkpoints with `end_reason: "reboot"` and the checkpoint's end time. The checkpoint is removed after recovery or normal finish.
+- **Automatic search.** Uses the saved NVS address when available. Otherwise, it checks devices named `KS…` or advertising `FE00` for notifying `FE01` and write-without-response `FE02`. Failed searches back off from 10 to 60 s. A watch subscription triggers an immediate attempt. With a workout suspended, the board retries immediately and then every 10 s.
+- **Local history.** Belt motion without the watch starts a walk. A watch subscription switches an open walk to a run. The run ends when the 30 s watch grace period expires. Continued belt motion starts a new walk. Three minutes of belt idle ends a walk. LittleFS stores every run and walks with at least 120 s of belt motion.
+- **Treadmill drops.** An R2 drop or 10 s without a status packet suspends the open workout for up to 10 minutes. The first known belt status resumes it if R2 time fell by at most 30 s and distance by at most 30 m. Positive time, distance and step deltas from the R2 fill the gap. Watch rules apply again on resume. If the window expires or the counters restart, the workout keeps the original drop time and reason.
+- **Recovery.** The board saves an open workout to `/littlefs/open_workout.json` at the start, every 60 s, and when the kind changes. Suspended workouts stay open for checkpoints. At boot the board archives eligible checkpoints with `end_reason: "reboot"` and the checkpoint's end time. The checkpoint is removed after recovery or normal finish.
 - **Optional Wi-Fi.** 2.4 GHz Wi-Fi adds NTP time (Europe/Kyiv) and the API at `http://treadpod.local`. The KS Fit release setting is off by default and persists in NVS.
-- **Debug log.** The board keeps a 16 KB log and one rotated copy. Boot, R2 drops and timeouts, workout start and finish, and Wi-Fi down flush promptly. Other lines can wait 30 s. On a soft reset, the board restores up to 20 valid recent lines from RTC memory.
+- **Debug log.** The board keeps a 16 KB log and one rotated copy. Boot, R2 drops and timeouts, workout start and finish, and Wi-Fi down flush promptly. So do `Workout suspended` (reason), `Workout resumed` (gap and R2 deltas), and `Workout closed after drop` (window expired or counters restarted). Other lines can wait 30 s. On a soft reset, the board restores up to 20 valid recent lines from RTC memory.
 - **R2 diagnostics.** Failed searches log once, then at most every 30 min until the R2 is found. The first failed reconnect after a drop checks for the R2's advertisement. Drop lines include 10 s of poll attempts, writes accepted by NimBLE, status packets, and HTTP requests, plus loop timing, radio readings, belt state, and heap. The poll uses write without response.
 
 ### Build and flash
@@ -98,9 +88,9 @@ The PC POSTs `firmware.bin` to `/update` (HTTP basic auth, user `treadpod`, pass
 
 | Request | Returns |
 |---|---|
-| `GET /status` | Watch, belt, speed, cadence, steps, Wi-Fi, time, and drop counters. Includes `ksfit_release`, `session` (`null` or `kind`, `running_s`, `distance_m`, `steps`), `boot` (`count`, `reset_reason`, `previous_uptime_s`), `heap_free`, `heap_min`, `r2_rssi` (dBm or `null`), and `r2_search_failures` since boot. |
+| `GET /status` | Watch, belt, speed, cadence, steps, Wi-Fi, time, and drop counters. Includes `ksfit_release`, `session` (`null` or `kind`, `running_s`, `distance_m`, `steps`, `suspended`), `boot` (`count`, `reset_reason`, `previous_uptime_s`), `heap_free`, `heap_min`, `r2_rssi` (dBm or `null`), and `r2_search_failures` since boot. The session's `suspended` flag is true while waiting for R2 status after a drop. |
 | `GET /boots` | Last 10 boots from NVS, newest first. Each has the same fields as `boot` plus `time`, filled in after NTP sync. Unknown previous uptime and wall time are `null`. |
-| `GET /workouts?limit=N` | Saved workouts, newest first. `kind` is `walk` or `run`. Recovered entries use `end_reason: "reboot"`. New records include `boot_count`, `max_status_gap_ms`, `r2_rssi_min`, `r2_rssi_avg` (both `null` without a reading), and `http_requests`. The app reads older entries as runs and accepts optional `resumes` and `gap_s`. |
+| `GET /workouts?limit=N` | Saved workouts, newest first. `kind` is `walk` or `run`. Recovered entries use `end_reason: "reboot"`. New records and checkpoints include `resumes` (resume count) and `gap_s` (total seconds across resumed gaps). Both are zero before a resume. Records also include `boot_count`, `max_status_gap_ms`, `r2_rssi_min`, `r2_rssi_avg` (both `null` without a reading), and `http_requests`. The app reads entries without a kind as runs. |
 | `POST /settings?ksfit_release=0\|1` | Saves the KS Fit release setting and returns 204. |
 | `GET /log?lines=N` | Last debug log lines, including the rotated segment and pending lines. |
 | `GET /treadmill` | Saved treadmill address (or `null`) and last seen name |
@@ -112,6 +102,19 @@ The PC POSTs `firmware.bin` to `/update` (HTTP basic auth, user `treadpod`, pass
 ## Windows desktop app
 
 Built with **C# (.NET 8)**, **Avalonia UI**, native `Windows.Devices.Bluetooth` WinRT APIs, and **Velopack**:
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/startup.png" width="310" alt="TreadPod tray popover after boot" /><br />
+      <sub><b>Waiting in the tray:</b> reminds you to re-pair once after boot, vanishes automatically when COROS connects.</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/running.png" width="310" alt="TreadPod live run with pace and sparkline" /><br />
+      <sub><b>Live run:</b> pace-first HUD, speed sparkline, cadence, steps, and R2 distance.</sub>
+    </td>
+  </tr>
+</table>
 
 - **Tray-first popover:** Lives cleanly in the system tray with a color-coded status dot (gray waiting · amber scanning/idle · green running · blue released for KS Fit · red Bluetooth off), optional stay-on-top pin, and an inline confirmation warning before quitting.
 - **Sleep/wake aware:** Watches Windows power resume events, restarts GATT advertising automatically, and brings back the re-pair banner.
@@ -245,9 +248,11 @@ py r2_probe.py                                  # raw read-only R2 status log
 
 ## Other treadmills, watches & contributing
 
-TreadPod was built for my own setup (**KingSmith R2 `KS-SC-BLR2C` + COROS PACE 4 on Windows 11**). The Bluetooth RSC (`0x1814`) foot-pod output is standard and may work with other watches that accept BLE foot pods, while other WalkingPad/KingSmith revisions or FTMS treadmills may need small protocol adjustments.
+TreadPod was built and tested for my own setup (**KingSmith R2 `KS-SC-BLR2C` + COROS PACE 4**, using both **ESP-WROOM-32** and **Windows 11**). The Bluetooth RSC (`0x1814`) foot-pod output is standard and may work with other watches that accept BLE foot pods, while the `FE00` WalkingPad protocol is shared across several KingSmith/WalkingPad models (`A1`, `C1`, `C2`, `P1`, `R1 Pro`, `R2`), though only the R2 has been physically tested here. Other hardware revisions or FTMS treadmills would need protocol adjustments.
 
-Feel free to fork and adapt it for your own setup, or open an [Issue](https://github.com/mikhalov/TreadPod/issues) or Pull Request for your treadmill, watch, or use case (a quick BLE service dump or `r2_probe.py` output is always helpful).
+Feel free to fork and adapt it for your own setup, or open an [Issue](https://github.com/mikhalov/TreadPod/issues) or Pull Request to expand support for your treadmill, watch, or use case (a quick BLE service dump or `r2_probe.py` output is always helpful).
+
+> **Why not an Android app on your main phone?** Testing with nRF Connect showed that the COROS PACE 4 maintains only one BLE link per phone: opening the COROS companion app kicks off the foot pod and takes over the connection. A dedicated spare Android device without the COROS app avoids that conflict.
 
 ---
 

@@ -19,6 +19,11 @@ public sealed class BoardClientTests
     internal static string StatusWithSession => StatusJson.TrimEnd()[..^1] +
         ""","ksfit_release":false,"session":{"kind":"walk","running_s":125.75,"distance_m":149.8,"steps":258}}""";
 
+    internal static string SuspendedStatusWithSession => StatusWithSession
+        .Replace("\"streaming\"", "\"not found\"")
+        .Replace("\"kmh\":0.5", "\"kmh\":0.0")
+        .Replace("\"steps\":258", "\"steps\":258,\"suspended\":true");
+
     internal static string WalkJson => WorkoutJson.TrimEnd()[..^1] + ""","kind":"walk"}""";
 
     [Fact]
@@ -157,6 +162,25 @@ public sealed class BoardClientTests
         Assert.True(await board.SetKsFitReleaseAsync(false));
         Assert.True(await board.PollStatusAsync());
         Assert.False(board.LastStatus!.KsFitRelease);
+    }
+
+    [Fact]
+    public async Task ParsesOptionalSuspensionOnAnOpenSession()
+    {
+        var body = SuspendedStatusWithSession;
+        using var http = new HttpClient(new FakeBoardHandler(_ => FakeBoardHandler.Ok(body)));
+        var board = new BoardClient(http, new Uri("http://treadpod.local"));
+
+        Assert.True(await board.PollStatusAsync());
+        Assert.Equal(new BoardSession("walk", 125.75, 149.8, 258, true), board.LastStatus!.Session);
+
+        body = body.Replace("\"suspended\":true", "\"suspended\":false");
+        Assert.True(await board.PollStatusAsync());
+        Assert.False(board.LastStatus!.Session!.Suspended);
+
+        body = StatusWithSession;
+        Assert.True(await board.PollStatusAsync());
+        Assert.Null(board.LastStatus!.Session!.Suspended);
     }
 
     [Fact]

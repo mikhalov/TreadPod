@@ -339,13 +339,14 @@ int formatWorkout(char (&line)[kWorkoutLineSize], const WorkoutRecord& workout, 
     return std::snprintf(line, sizeof(line),
         "{\"kind\":\"%s\",\"boot_count\":%u,\"start_uptime_ms\":%llu,\"start_time\":%s,\"end_time\":%s,\"end_uptime_ms\":%llu,"
         "\"running_s\":%.3f,\"distance_m_integrated\":%.2f,\"r2_distance_raw\":%d,\"r2_time_s\":%d,"
-        "\"steps\":%d,\"avg_kmh\":%.2f,\"max_kmh\":%.1f,\"avg_spm\":%.2f,"
+        "\"steps\":%d,\"avg_kmh\":%.2f,\"max_kmh\":%.1f,\"avg_spm\":%.2f,\"resumes\":%u,\"gap_s\":%.3f,"
         "\"max_status_gap_ms\":%llu,\"r2_rssi_min\":%s,\"r2_rssi_avg\":%s,\"http_requests\":%u,\"end_reason\":%s%s}\n",
         workoutKindName(summary.kind), static_cast<unsigned>(boots.count),
         static_cast<unsigned long long>(summary.startMs), startJson, endJson,
         static_cast<unsigned long long>(summary.endMs), summary.runningMs / 1000.0, summary.distanceM,
         summary.r2DistanceRaw, summary.r2TimeS, summary.steps, summary.avgKmh(), summary.maxKmh,
-        summary.avgSpm(), static_cast<unsigned long long>(summary.maxStatusGapMs), rssiMin, rssiAvg,
+        summary.avgSpm(), static_cast<unsigned>(summary.resumes), summary.gapMs / 1000.0,
+        static_cast<unsigned long long>(summary.maxStatusGapMs), rssiMin, rssiAvg,
         static_cast<unsigned>(summary.httpRequests), endReason, open ? ",\"open\":true" : "");
 }
 
@@ -433,7 +434,9 @@ bool recoverCheckpoint() {
         } else {
             cJSON_DeleteItemFromObjectCaseSensitive(json.get(), "open");
             cJSON_DeleteItemFromObjectCaseSensitive(json.get(), "end_reason");
-            if (!cJSON_AddStringToObject(json.get(), "end_reason", workoutEndName(WorkoutEnd::Reboot))) {
+            if ((!get("resumes") && !cJSON_AddNumberToObject(json.get(), "resumes", 0)) ||
+                (!get("gap_s") && !cJSON_AddNumberToObject(json.get(), "gap_s", 0)) ||
+                !cJSON_AddStringToObject(json.get(), "end_reason", workoutEndName(WorkoutEnd::Reboot))) {
                 return false;
             }
             if (!cJSON_PrintPreallocated(json.get(), line, sizeof(line) - 1, false)) {

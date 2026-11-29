@@ -7,6 +7,13 @@ namespace treadpod {
 enum class R2State { WaitingForWatch, Scanning, NotFound, ConnectedIdle, Running, ReleasedForKsFit };
 enum class ScanResult { Pending, Failed, Connected };
 enum class Action { None, StartScan, CancelScan, Poll, ReleaseForWatch, ReleaseForIdle, ReleaseForR2Drop };
+enum class WorkoutLinkChange { Suspended, Resumed, WindowExpired, CountersRestarted };
+
+struct WorkoutLinkEvent {
+    WorkoutLinkChange change;
+    WorkoutEnd reason;
+    WorkoutGap gap{};
+};
 
 struct Snapshot {
     R2State r2 = R2State::WaitingForWatch;
@@ -24,17 +31,30 @@ public:
     Action tick(TimeMs now, bool watchSubscribed, ScanResult scan = ScanResult::Pending);
     Action onPollResult(TimeMs now, bool success);
     std::optional<R2Status> onPacket(TimeMs now, const uint8_t* packet, std::size_t size);
-    void sampleR2Rssi(int rssi) { workout_.sampleR2Rssi(rssi); }
+    void sampleR2Rssi(int rssi) { if (!sessionSuspended()) workout_.sampleR2Rssi(rssi); }
 
     const Snapshot& snapshot() const { return snapshot_; }
     uint32_t statusTimeouts() const { return statusTimeouts_; }
     Measurement measurement() const;
-    std::optional<WorkoutSummary> session(TimeMs now) const { return workout_.current(now); }
+    std::optional<WorkoutSummary> session(TimeMs now) const {
+        return workout_.current(suspended_ ? suspended_->at : now);
+    }
     std::optional<WorkoutKind> sessionKind() const { return workout_.kind(); }
+    bool sessionSuspended() const { return suspended_.has_value(); }
     std::optional<WorkoutSummary> takeFinishedWorkout();
+    std::optional<WorkoutLinkEvent> takeWorkoutLinkEvent();
 
 private:
+    struct Suspension {
+        TimeMs at;
+        WorkoutEnd reason;
+        R2Status last;
+    };
+
     bool r2Connected() const;
+    void expireSuspension(TimeMs now);
+    void closeSuspendedWorkout(WorkoutLinkChange change);
+    void updateWorkoutKind(TimeMs now);
     void finishIdleWalk(TimeMs now);
     void finishWorkout(TimeMs now, WorkoutEnd reason);
     void release(TimeMs now, WorkoutEnd reason, bool blockWorkout);
@@ -44,6 +64,8 @@ private:
     CadenceCalculator cadence_;
     Workout workout_;
     std::optional<WorkoutSummary> finishedWorkout_;
+    std::optional<Suspension> suspended_;
+    std::optional<WorkoutLinkEvent> workoutLinkEvent_;
     std::optional<R2Status> lastPacket_;
     std::optional<TimeMs> lastStatusPacket_;
     std::optional<TimeMs> lastWatchSeen_;

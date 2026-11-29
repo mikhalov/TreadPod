@@ -4,7 +4,7 @@ namespace TreadPod.Core.Board;
 
 public sealed record BoardWatch(bool? Subscribed, int? SubscribedHandles);
 
-public sealed record BoardSession(string? Kind, double? RunningS, double? DistanceM, int? Steps);
+public sealed record BoardSession(string? Kind, double? RunningS, double? DistanceM, int? Steps, bool? Suspended = null);
 
 public sealed record BoardBoot(long? Count, string? ResetReason, long? PreviousUptimeS);
 

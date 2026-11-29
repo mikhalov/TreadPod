@@ -25,6 +25,8 @@ struct WorkoutSummary {
     int64_t r2RssiSum = 0;
     uint32_t r2RssiSamples = 0;
     uint32_t httpRequests = 0;
+    uint32_t resumes = 0;
+    TimeMs gapMs = 0;
 
     double avgKmh() const { return runningMs ? distanceM * 3600 / runningMs : 0; }
     double avgSpm() const { return runningMs ? cadenceSpmMs / runningMs : 0; }
@@ -34,11 +36,19 @@ struct WorkoutSummary {
     }
 };
 
+struct WorkoutGap {
+    TimeMs elapsedMs = 0;
+    int runningS = 0;
+    int distanceM = 0;
+};
+
 class Workout {
 public:
     // Returns true on the first state-1 packet of a workout.
     bool sample(TimeMs now, const R2Status& status, int cadenceSpm, WorkoutKind kind = WorkoutKind::Run);
     void start(TimeMs now, const R2Status& status, int cadenceSpm, WorkoutKind kind);
+    void suspend(TimeMs now);
+    WorkoutGap resume(TimeMs now, const R2Status& status, TimeMs gapMs);
     void sampleStatusGap(TimeMs gap);
     void sampleR2Rssi(int rssi);
     std::optional<WorkoutKind> kind() const;

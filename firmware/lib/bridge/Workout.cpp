@@ -38,6 +38,27 @@ void Workout::start(TimeMs now, const R2Status& status, int cadenceSpm, WorkoutK
     sample(now, status, cadenceSpm);
 }
 
+void Workout::suspend(TimeMs) {
+    // Stop at the last status packet. The R2 counter deltas on resume cover the silence
+    // after it, so integrating up to the drop would count those seconds twice.
+    running_ = false;
+}
+
+WorkoutGap Workout::resume(TimeMs now, const R2Status& status, TimeMs gapMs) {
+    const WorkoutGap gap{gapMs, std::max(0, status.timeSeconds - summary_.r2TimeS),
+                         std::max(0, status.distanceDecameters - summary_.r2DistanceRaw) * 10};
+    summary_.runningMs += static_cast<TimeMs>(gap.runningS) * 1000;
+    summary_.distanceM += gap.distanceM;
+    summary_.steps += std::max(0, status.steps - lastSteps_);
+    summary_.r2TimeS = status.timeSeconds;
+    summary_.r2DistanceRaw = status.distanceDecameters;
+    ++summary_.resumes;
+    summary_.gapMs += gap.elapsedMs;
+    lastMs_ = now;
+    lastSteps_ = status.steps;
+    return gap;
+}
+
 void Workout::sampleStatusGap(TimeMs gap) {
     if (active_) {
         summary_.maxStatusGapMs = std::max(summary_.maxStatusGapMs, gap);

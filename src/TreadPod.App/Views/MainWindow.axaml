@@ -294,6 +294,11 @@
                 </Canvas>
 
                 <StackPanel Grid.Row="2" Spacing="10">
+                  <Button x:Name="EndWorkoutRunningButton" Classes="subtle-btn" HorizontalAlignment="Right"
+                          IsVisible="{Binding ShowBoardSessionKind}" IsEnabled="{Binding CanEndWorkout}"
+                          Content="{Binding EndWorkoutButtonText}" Command="{Binding RequestEndWorkoutCommand}" />
+                  <TextBlock FontSize="12" Foreground="#FDA4AF" TextWrapping="Wrap"
+                             IsVisible="{Binding ShowEndWorkoutError}" Text="{Binding Text.BoardEndWorkoutFailed}" />
                   <Border Height="1" Background="#1AFFFFFF" />
                   <Grid ColumnDefinitions="*,*,*">
                     <StackPanel Grid.Column="0" HorizontalAlignment="Center" Spacing="2">
@@ -361,8 +366,13 @@
                     </StackPanel>
                   </Grid>
                   <Border Height="1" Background="#1AFFFFFF" Margin="0,2" />
-                  <TextBlock x:Name="SuspendedBoardSessionLabel" Classes="board-detail"
-                             IsVisible="{Binding ShowSuspendedBoardSession}" Text="{Binding BoardSessionKindText}" TextWrapping="Wrap" />
+                  <TextBlock x:Name="BoardSessionLabel" Classes="board-detail"
+                             IsVisible="{Binding ShowBoardSessionKind}" Text="{Binding BoardSessionText}" TextWrapping="Wrap" />
+                  <TextBlock Classes="board-detail" Foreground="#FDA4AF"
+                             IsVisible="{Binding ShowEndWorkoutError}" Text="{Binding Text.BoardEndWorkoutFailed}" TextWrapping="Wrap" />
+                  <Button x:Name="EndWorkoutButton" Classes="subtle-btn" HorizontalAlignment="Right"
+                          IsVisible="{Binding ShowBoardSessionKind}" IsEnabled="{Binding CanEndWorkout}"
+                          Content="{Binding EndWorkoutButtonText}" Command="{Binding RequestEndWorkoutCommand}" />
                   <TextBlock Classes="board-detail" Text="{Binding BoardBeltText}" />
                   <TextBlock Classes="board-detail" Text="{Binding BoardWifiText}" />
                   <TextBlock Classes="board-detail" Text="{Binding BoardTimeText}" />
@@ -620,6 +630,24 @@
                   </StackPanel>
                 </StackPanel>
               </Border>
+            </StackPanel>
+          </Border>
+        </Grid>
+
+        <Grid x:Name="EndWorkoutConfirmBox" IsVisible="{Binding IsEndWorkoutConfirmOpen}"
+              KeyboardNavigation.TabNavigation="Cycle" Background="#B80B0D11">
+          <Border VerticalAlignment="Center" Margin="16" Background="#FF181B22"
+                  BorderBrush="#4DF43F5E" BorderThickness="1" CornerRadius="12" Padding="12">
+            <StackPanel Spacing="8">
+              <TextBlock Text="{Binding Text.BoardEndWorkoutConfirmMessage}" FontSize="12"
+                         Foreground="#FECDD3" TextWrapping="Wrap" />
+              <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="6">
+                <Button x:Name="CancelEndWorkoutButton" Classes="subtle-btn"
+                        Content="{Binding Text.ExitCancelLabel}" Command="{Binding CancelEndWorkoutCommand}" />
+                <Button x:Name="ConfirmEndWorkoutButton" Classes="danger-solid-btn"
+                        IsEnabled="{Binding CanEndWorkout}" Content="{Binding Text.BoardEndWorkout}"
+                        Command="{Binding ConfirmEndWorkoutCommand}" />
+              </StackPanel>
             </StackPanel>
           </Border>
         </Grid>

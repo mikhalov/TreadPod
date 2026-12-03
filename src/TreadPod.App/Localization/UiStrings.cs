@@ -123,6 +123,13 @@ public sealed class UiStrings
     public required string BoardWorkoutWalk { get; init; }
     public required string BoardWorkoutRun { get; init; }
     public required string BoardSessionLinkLost { get; init; }
+    public required string BoardSessionFormat { get; init; }
+    public required string BoardAutoEndFormat { get; init; }
+    public required string BoardEndWorkout { get; init; }
+    public required string BoardEndingWorkout { get; init; }
+    public required string BoardEndWorkoutConfirmMessage { get; init; }
+    public required string BoardEndWorkoutFailed { get; init; }
+    public required string BoardReasonUser { get; init; }
     public required string BoardReasonWatchJoined { get; init; }
     public required string BoardReasonWatchLeft { get; init; }
     public required string BoardReasonBeltIdle { get; init; }
@@ -156,6 +163,7 @@ public sealed class UiStrings
         "r2_drop" => BoardReasonR2Drop,
         "status_timeout" => BoardReasonStatusTimeout,
         "reboot" => BoardReasonReboot,
+        "user" => BoardReasonUser,
         _ => reason
     };
 
@@ -284,6 +292,13 @@ public sealed class UiStrings
         BoardWorkoutWalk = "Walk",
         BoardWorkoutRun = "Run",
         BoardSessionLinkLost = "treadmill link lost",
+        BoardSessionFormat = "Workout: {0}",
+        BoardAutoEndFormat = "ends on its own in {0}",
+        BoardEndWorkout = "End workout",
+        BoardEndingWorkout = "Ending…",
+        BoardEndWorkoutConfirmMessage = "End the workout now? The board saves it, and a new one starts only after the belt stops.",
+        BoardEndWorkoutFailed = "Could not end the workout. Try again.",
+        BoardReasonUser = "ended from the app",
         BoardReasonWatchJoined = "watch connected",
         BoardReasonWatchLeft = "watch disconnected",
         BoardReasonBeltIdle = "belt idle",
@@ -421,6 +436,13 @@ public sealed class UiStrings
         BoardWorkoutWalk = "Ходьба",
         BoardWorkoutRun = "Біг",
         BoardSessionLinkLost = "немає зв'язку з доріжкою",
+        BoardSessionFormat = "Тренування: {0}",
+        BoardAutoEndFormat = "авто-завершення через {0}",
+        BoardEndWorkout = "Завершити тренування",
+        BoardEndingWorkout = "Завершення…",
+        BoardEndWorkoutConfirmMessage = "Завершити тренування зараз? Плата його збереже, а нове почнеться тільки після зупинки полотна.",
+        BoardEndWorkoutFailed = "Не вдалося завершити тренування. Спробуй ще раз.",
+        BoardReasonUser = "завершено в застосунку",
         BoardReasonWatchJoined = "годинник підключився",
         BoardReasonWatchLeft = "годинник відключився",
         BoardReasonBeltIdle = "простій полотна",

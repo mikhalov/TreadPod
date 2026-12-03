@@ -41,6 +41,10 @@ public:
     }
     std::optional<WorkoutKind> sessionKind() const { return workout_.kind(); }
     bool sessionSuspended() const { return suspended_.has_value(); }
+    // Time left before a suspended workout closes on its own; empty when nothing is suspended.
+    std::optional<TimeMs> resumeLeftMs(TimeMs now) const;
+    // Ends the open or suspended workout now. The next workout starts only after the belt stops.
+    bool endWorkout(TimeMs now);
     std::optional<WorkoutSummary> takeFinishedWorkout();
     std::optional<WorkoutLinkEvent> takeWorkoutLinkEvent();
 
@@ -54,6 +58,8 @@ private:
     bool r2Connected() const;
     void expireSuspension(TimeMs now);
     void closeSuspendedWorkout(WorkoutLinkChange change);
+    void clearSuspension();
+    void releaseBeltStopWait(TimeMs now, const R2Status& status);
     void updateWorkoutKind(TimeMs now);
     void finishIdleWalk(TimeMs now);
     void finishWorkout(TimeMs now, WorkoutEnd reason);
@@ -81,6 +87,10 @@ private:
     bool watchPresent_ = false;
     bool ranOnThisConnection_ = false;
     bool releasedForWorkout_ = false;
+    // After an End from the app: hold off the next workout until the belt stops or the treadmill restarts.
+    bool waitForBeltStop_ = false;
+    std::optional<R2Status> endedAt_;
+    std::optional<TimeMs> lastKnownPacket_;
 };
 
 class AdvertisingRetry {

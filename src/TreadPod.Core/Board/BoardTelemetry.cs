@@ -4,7 +4,9 @@ namespace TreadPod.Core.Board;
 
 public sealed record BoardWatch(bool? Subscribed, int? SubscribedHandles);
 
-public sealed record BoardSession(string? Kind, double? RunningS, double? DistanceM, int? Steps, bool? Suspended = null);
+// ResumeLeftS counts down while Suspended; it is null otherwise and on firmware before 2026-12-03.
+public sealed record BoardSession(string? Kind, double? RunningS, double? DistanceM, int? Steps, bool? Suspended = null,
+    int? ResumeLeftS = null);
 
 public sealed record BoardBoot(long? Count, string? ResetReason, long? PreviousUptimeS);
 

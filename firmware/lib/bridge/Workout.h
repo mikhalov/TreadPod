@@ -5,7 +5,7 @@
 namespace treadpod {
 
 enum class WorkoutKind { Walk, Run };
-enum class WorkoutEnd { WatchJoined, WatchLeft, BeltIdle, R2Drop, StatusTimeout, Reboot };
+enum class WorkoutEnd { WatchJoined, WatchLeft, BeltIdle, R2Drop, StatusTimeout, Reboot, User };
 inline constexpr TimeMs kMinimumWalkRunningMs = 120000;
 
 struct WorkoutSummary {

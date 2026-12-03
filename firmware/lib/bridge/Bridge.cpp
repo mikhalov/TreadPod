@@ -159,6 +159,8 @@ std::optional<R2Status> Bridge::onPacket(TimeMs now, const uint8_t* packet, std:
     }
 
     expireSuspension(now);
+    releaseBeltStopWait(now, *status);
+    lastKnownPacket_ = now;
     bool resumed = false;
     if (suspended_) {
         const auto& last = suspended_->last;
@@ -204,7 +206,9 @@ std::optional<R2Status> Bridge::onPacket(TimeMs now, const uint8_t* packet, std:
         ranOnThisConnection_ = true;
         idleSince_.reset();
         beltStoppedSince_.reset();
-        workout_.sample(now, *status, spm, watchPresent_ ? WorkoutKind::Run : WorkoutKind::Walk);
+        if (!waitForBeltStop_) {
+            workout_.sample(now, *status, spm, watchPresent_ ? WorkoutKind::Run : WorkoutKind::Walk);
+        }
     }
     if (resumed) {
         updateWorkoutKind(now);
@@ -237,10 +241,53 @@ void Bridge::expireSuspension(TimeMs now) {
 void Bridge::closeSuspendedWorkout(WorkoutLinkChange change) {
     finishWorkout(suspended_->at, suspended_->reason);
     workoutLinkEvent_ = WorkoutLinkEvent{change, suspended_->reason};
+    clearSuspension();
+}
+
+void Bridge::clearSuspension() {
     suspended_.reset();
     beltStoppedSince_.reset();
     if (r2Connected()) {
         resetBackoff();
+    }
+}
+
+std::optional<TimeMs> Bridge::resumeLeftMs(TimeMs now) const {
+    if (!suspended_) {
+        return std::nullopt;
+    }
+    const TimeMs elapsed = now - suspended_->at;
+    return elapsed >= kResumeWindow ? 0 : kResumeWindow - elapsed;
+}
+
+bool Bridge::endWorkout(TimeMs now) {
+    if (!workout_.kind()) {
+        return false;
+    }
+    if (suspended_) {
+        // No belt data after the drop: the workout ends where the link was lost.
+        endedAt_ = suspended_->last;
+        finishWorkout(suspended_->at, WorkoutEnd::User);
+        clearSuspension();
+    } else {
+        endedAt_ = lastPacket_;
+        finishWorkout(now, WorkoutEnd::User);
+    }
+    waitForBeltStop_ = true;
+    return true;
+}
+
+void Bridge::releaseBeltStopWait(TimeMs now, const R2Status& status) {
+    if (!waitForBeltStop_) {
+        return;
+    }
+    // A stop can go unseen: the treadmill may be switched off and on, or out of reach, and then started again.
+    const bool countersRestarted = endedAt_ && (status.timeSeconds + 30 < endedAt_->timeSeconds ||
+                                                status.distanceDecameters + 3 < endedAt_->distanceDecameters);
+    const bool longSilence = lastKnownPacket_ && now - *lastKnownPacket_ >= kResumeWindow;
+    if (!status.isRunning() || countersRestarted || longSilence) {
+        waitForBeltStop_ = false;
+        endedAt_.reset();
     }
 }
 

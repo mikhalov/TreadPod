@@ -163,6 +163,17 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
         });
         CancelForgetTreadmillCommand = new RelayCommand(() => IsForgetConfirmOpen = false);
         ConfirmForgetTreadmillCommand = new RelayCommand(ConfirmForgetTreadmill);
+        RequestEndWorkoutCommand = new RelayCommand(() =>
+        {
+            if (CanEndWorkout)
+            {
+                _endWorkoutFailed = false;
+                IsEndWorkoutConfirmOpen = true;
+                OnPropertyChanged(nameof(ShowEndWorkoutError));
+            }
+        });
+        CancelEndWorkoutCommand = new RelayCommand(() => IsEndWorkoutConfirmOpen = false);
+        ConfirmEndWorkoutCommand = new RelayCommand(ConfirmEndWorkout);
         ToggleKsFitReleaseCommand = new RelayCommand(ToggleKsFitRelease);
         ApplySourceSettings(settingsStore?.LoadSource() ?? SourceSettings.Default);
     }

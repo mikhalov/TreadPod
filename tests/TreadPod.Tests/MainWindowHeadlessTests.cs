@@ -35,6 +35,7 @@ public sealed class MainWindowHeadlessTests
             Assert.Equal(AppLanguage.En, vm.Language);
             Assert.Equal(SourceSettings.Default, vm.Source);
             var forgetCalls = 0;
+            var endCalls = 0;
             var logCalls = 0;
             var statusJson = BoardClientTests.StatusWithSession;
             var releaseCalls = 0;
@@ -59,6 +60,11 @@ public sealed class MainWindowHeadlessTests
                         return FakeBoardHandler.Ok(forgetCalls == 0
                             ? """{"saved":"82:20:00:28:45:ab","name":"KS-SC-BLR2C"}"""
                             : """{"saved":null,"name":"KS-SC-BLR2C"}""");
+                    case "/workout/end":
+                        Assert.Equal(HttpMethod.Post, request.Method);
+                        endCalls++;
+                        statusJson = BoardClientTests.StatusJson.Replace("\"streaming\"", "\"connected, belt idle\"").Replace("\"kmh\":0.5", "\"kmh\":0.0");
+                        return new HttpResponseMessage(HttpStatusCode.Accepted);
                     case "/treadmill/forget":
                         Assert.Equal(HttpMethod.Post, request.Method);
                         forgetCalls++;
@@ -117,14 +123,34 @@ public sealed class MainWindowHeadlessTests
                 SaveFrame(window, "05_board_running.png");
 
                 statusJson = BoardClientTests.SuspendedStatusWithSession;
-                var suspendedSession = window.FindControl<TextBlock>("SuspendedBoardSessionLabel")!;
-                await WaitForUiAsync(() => suspendedSession.IsEffectivelyVisible);
-                Assert.Equal("Walk · treadmill link lost", suspendedSession.Text);
+                var suspendedSession = window.FindControl<TextBlock>("BoardSessionLabel")!;
+                await WaitForUiAsync(() => suspendedSession.IsEffectivelyVisible && vm.ShowSuspendedBoardSession);
+                Assert.Equal("Workout: Walk · treadmill link lost · ends on its own in 7:42", suspendedSession.Text);
                 ClickControl(window, window.FindControl<Button>("MenuButton")!);
                 ClickControl(window, window.FindControl<Button>("LangUkButton")!);
-                Assert.Equal("Ходьба · немає зв'язку з доріжкою", suspendedSession.Text);
+                Assert.Equal("Тренування: Ходьба · немає зв'язку з доріжкою · авто-завершення через 7:42", suspendedSession.Text);
                 ClickControl(window, window.FindControl<Button>("LangEnButton")!);
                 ClickControl(window, window.FindControl<Button>("MenuButton")!);
+                SaveFrame(window, "06a_board_suspended_countdown.png");
+
+                // Ending asks first, then posts once; the board then reports no workout and the old steps go away.
+                var endWorkout = window.FindControl<Button>("EndWorkoutButton")!;
+                var endConfirmation = window.FindControl<Grid>("EndWorkoutConfirmBox")!;
+                Assert.True(endWorkout.IsEffectivelyVisible);
+                ClickControl(window, endWorkout);
+                Assert.True(endConfirmation.IsVisible);
+                SaveFrame(window, "06b_board_end_confirm.png");
+                ClickControl(window, window.FindControl<Button>("CancelEndWorkoutButton")!);
+                Assert.False(endConfirmation.IsVisible);
+                Assert.Equal(0, endCalls);
+                ClickControl(window, endWorkout);
+                ClickControl(window, window.FindControl<Button>("ConfirmEndWorkoutButton")!);
+                await WaitForUiAsync(() => endCalls == 1 && !vm.ShowBoardSessionKind);
+                Assert.True(window.FindControl<Border>("BoardStatusPanel")!.IsVisible);
+                Assert.False(suspendedSession.IsEffectivelyVisible);
+                Assert.False(endWorkout.IsEffectivelyVisible);
+                Assert.False(vm.ShowEndWorkoutError);
+                Assert.Equal("—", vm.StepsText);
 
                 statusJson = BoardClientTests.StatusJson.Replace("\"streaming\"", "\"connected, belt idle\"").Replace("\"kmh\":0.5", "\"kmh\":0.0");
                 await WaitForUiAsync(() => !suspendedSession.IsEffectivelyVisible);

@@ -89,6 +89,7 @@ If USB upload fails with `Wrong boot mode 0x13`, run `py tools\flash_usb.py COM4
 | `GET /log?lines=N` | Recent rotating debug log lines |
 | `GET /treadmill` | Saved treadmill address and last seen name |
 | `POST /treadmill/forget` | Clears the saved treadmill so the next search picks a new one |
+| `POST /workout/end` | Ends the open or suspended workout now; the next one starts only after the belt stops |
 | `POST /update` | Raw `firmware.bin` OTA upload with basic auth (see [FIRMWARE.md](firmware/FIRMWARE.md#6-updates-over-wi-fi)) |
 
 Full JSON payload fields are documented in [FIRMWARE.md](firmware/FIRMWARE.md#10-runtime-details-diagnostics--http-api).

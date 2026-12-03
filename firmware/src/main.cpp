@@ -49,6 +49,8 @@ NimBLEAdvertising* advertising = nullptr;
 AdvertisingRetry advertisingRetry;
 TimeMs maxLoopGap = 0;
 std::atomic<uint32_t> httpRequests{0};
+// Set by POST /workout/end on the Wi-Fi task, taken by the BLE loop that owns the bridge.
+std::atomic<bool> endWorkoutRequested{false};
 std::atomic<uint32_t> lastHttpMs{0};
 std::atomic<int> wifiRssi{0};
 
@@ -812,6 +814,7 @@ struct StatusReport {
     unsigned r2SearchFailures = 0;
     std::optional<int> r2Rssi;
     bool sessionSuspended = false;
+    std::optional<TimeMs> resumeLeftMs;
 };
 static_assert(std::is_trivially_copyable_v<StatusReport>);
 
@@ -877,6 +880,9 @@ void runTick(bool subscribed) {
     const auto stamp = captureTimestamp();
     bridge.setKsFitRelease(ksFitReleaseEnabled());
     auto action = bridge.tick(stamp.uptimeMs, subscribed, r2.takeScanResult());
+    if (endWorkoutRequested.exchange(false) && bridge.endWorkout(stamp.uptimeMs)) {
+        logPromptly("Workout ended from the app");
+    }
     recordWorkoutEvents(bridge, stamp);
     if (action == Action::Poll) {
         action = r2.poll(bridge, subscribed);
@@ -946,13 +952,18 @@ void sendStatus(WebServer& server) {
     if (report.bridge.beltState) {
         std::snprintf(belt, sizeof(belt), "%u", static_cast<unsigned>(*report.bridge.beltState));
     }
-    char session[144] = "null";
+    char session[176] = "null";
     if (report.session) {
         const auto& current = report.session->summary;
+        char resumeLeft[16] = "null";
+        if (report.resumeLeftMs) {
+            std::snprintf(resumeLeft, sizeof(resumeLeft), "%u", static_cast<unsigned>((*report.resumeLeftMs + 999) / 1000));
+        }
         std::snprintf(session, sizeof(session),
-                      "{\"kind\":\"%s\",\"running_s\":%.3f,\"distance_m\":%.2f,\"steps\":%d,\"suspended\":%s}",
+                      "{\"kind\":\"%s\",\"running_s\":%.3f,\"distance_m\":%.2f,\"steps\":%d,\"suspended\":%s,"
+                      "\"resume_left_s\":%s}",
                       workoutKindName(current.kind), current.runningMs / 1000.0, current.distanceM, current.steps,
-                      report.sessionSuspended ? "true" : "false");
+                      report.sessionSuspended ? "true" : "false", resumeLeft);
     }
     char json[1024];
     std::snprintf(json, sizeof(json),
@@ -973,6 +984,17 @@ void sendStatus(WebServer& server) {
                   boot, kFirmwareBuildTime, littleFsFree,
                   ksFitReleaseEnabled() ? "true" : "false", session);
     server.send(200, "application/json", json);
+}
+
+void requestWorkoutEnd(WebServer& server) {
+    StatusReport report{};
+    xQueuePeek(statusReports, &report, 0);
+    if (!report.session) {
+        server.send(409, "text/plain", "No open workout\n");
+        return;
+    }
+    endWorkoutRequested = true;
+    server.send(202, "text/plain", "Ending workout\n");
 }
 
 void onWifiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
@@ -1107,6 +1129,7 @@ void wifiTask(void*) {
     server.on("/log", HTTP_GET, [&server] { sendLog(server); });
     server.on("/treadmill", HTTP_GET, [&server] { sendTreadmill(server); });
     server.on("/treadmill/forget", HTTP_POST, [&server] { forgetTreadmill(server); });
+    server.on("/workout/end", HTTP_POST, [&server] { requestWorkoutEnd(server); });
     // Wi-Fi firmware update: POST firmware.bin as the raw body (application/octet-stream) to /update,
     // HTTP basic auth user "treadpod", password from ota_secret.h. The PC connects to the board, so no PC
     // firewall rule is needed. The upload blocks this task only; the BLE bridge keeps running in loop().
@@ -1172,7 +1195,8 @@ void loop() {
         if (statusReports) {
             const StatusReport report{status, openWorkout(bridge, captureTimestamp()), watchPeers.subscribedHandles(),
                                       watchPeers.connects(), watchPeers.disconnects(), r2.connects(), r2.drops(),
-                                      bridge.statusTimeouts(), r2.searchFailures(), r2.rssi(), bridge.sessionSuspended()};
+                                      bridge.statusTimeouts(), r2.searchFailures(), r2.rssi(), bridge.sessionSuspended(),
+                                      bridge.resumeLeftMs(nowMs())};
             xQueueOverwrite(statusReports, &report);
         }
         char belt[4] = "-";

@@ -49,6 +49,10 @@ public sealed class BoardClient(HttpClient http, Uri address)
     public async Task<bool> ForgetTreadmillAsync(CancellationToken cancellationToken = default) =>
         await SendAsync(HttpMethod.Post, "/treadmill/forget", cancellationToken).ConfigureAwait(false) is not null;
 
+    // 409 when no workout is open: the board ended it already, so the result is false.
+    public async Task<bool> EndWorkoutAsync(CancellationToken cancellationToken = default) =>
+        await SendAsync(HttpMethod.Post, "/workout/end", cancellationToken).ConfigureAwait(false) is not null;
+
     public async Task<bool> SetKsFitReleaseAsync(bool enabled, CancellationToken cancellationToken = default) =>
         await SendAsync(HttpMethod.Post, enabled ? "/settings?ksfit_release=1" : "/settings?ksfit_release=0",
             cancellationToken).ConfigureAwait(false) is not null;

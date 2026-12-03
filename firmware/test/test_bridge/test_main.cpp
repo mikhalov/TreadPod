@@ -598,6 +598,86 @@ void suspended_workout_retries_every_ten_seconds_then_expires_and_backs_off() {
     TEST_ASSERT_TRUE(bridge.tick(635000, false) == Action::StartScan);
 }
 
+void ending_a_walk_waits_for_the_belt_to_stop_before_the_next_one() {
+    Bridge bridge;
+    connect(bridge, false);
+    TEST_ASSERT_FALSE(bridge.endWorkout(1500));
+    emit(bridge, 2000, 1, 36, 10);
+    emit(bridge, 200000, 1, 36, 300);
+    TEST_ASSERT_TRUE(bridge.endWorkout(200000));
+    const auto walk = bridge.takeFinishedWorkout();
+    TEST_ASSERT_TRUE(walk.has_value());
+    TEST_ASSERT_TRUE(walk->reason == WorkoutEnd::User);
+    TEST_ASSERT_EQUAL_UINT64(200000, walk->endMs);
+    TEST_ASSERT_FALSE(bridge.resumeLeftMs(200000).has_value());
+
+    emit(bridge, 201000, 1, 36, 310);
+    emit(bridge, 260000, 1, 36, 400);
+    TEST_ASSERT_FALSE(bridge.sessionKind().has_value());
+    TEST_ASSERT_FALSE(bridge.endWorkout(260000));
+
+    emit(bridge, 261000, 0, 0, 400);
+    TEST_ASSERT_FALSE(bridge.sessionKind().has_value());
+    emit(bridge, 262000, 1, 36, 405);
+    TEST_ASSERT_TRUE(bridge.sessionKind() == WorkoutKind::Walk);
+    TEST_ASSERT_EQUAL_INT(0, bridge.session(262000)->steps);
+}
+
+void ending_a_suspended_workout_counts_down_then_closes_at_the_drop() {
+    Bridge bridge;
+    connect(bridge);
+    emit(bridge, 2000, 1, 72, 1800, 1177, 250);
+    TEST_ASSERT_TRUE(bridge.onPollResult(3000, false) == Action::ReleaseForR2Drop);
+    TEST_ASSERT_TRUE(bridge.sessionSuspended());
+    TEST_ASSERT_EQUAL_UINT64(600000, *bridge.resumeLeftMs(3000));
+    TEST_ASSERT_EQUAL_UINT64(480000, *bridge.resumeLeftMs(123000));
+    bridge.takeWorkoutLinkEvent();
+
+    TEST_ASSERT_TRUE(bridge.endWorkout(123000));
+    TEST_ASSERT_FALSE(bridge.sessionSuspended());
+    TEST_ASSERT_FALSE(bridge.resumeLeftMs(123000).has_value());
+    TEST_ASSERT_FALSE(bridge.takeWorkoutLinkEvent().has_value());
+    const auto run = bridge.takeFinishedWorkout();
+    TEST_ASSERT_TRUE(run.has_value());
+    TEST_ASSERT_TRUE(run->reason == WorkoutEnd::User);
+    TEST_ASSERT_EQUAL_UINT64(3000, run->endMs);
+
+    // The treadmill comes back with the belt still moving: no resume and no new workout yet.
+    TEST_ASSERT_TRUE(bridge.tick(130000, true) == Action::StartScan);
+    TEST_ASSERT_TRUE(bridge.tick(131000, true, ScanResult::Connected) == Action::Poll);
+    emit(bridge, 131500, 1, 72, 1900, 1300, 270);
+    TEST_ASSERT_FALSE(bridge.sessionKind().has_value());
+    emit(bridge, 132000, 0, 0, 1900, 1300, 270);
+    emit(bridge, 133000, 1, 72, 1905, 1301, 270);
+    TEST_ASSERT_TRUE(bridge.sessionKind() == WorkoutKind::Run);
+}
+
+void ending_then_a_treadmill_restart_or_long_silence_starts_the_next_workout_while_running() {
+    // Treadmill switched off and on: its counters restart, so the stop happened even if no stopped packet came.
+    Bridge bridge;
+    connect(bridge, false);
+    emit(bridge, 2000, 1, 36, 10, 100, 50);
+    emit(bridge, 200000, 1, 36, 300, 300, 80);
+    TEST_ASSERT_TRUE(bridge.endWorkout(200000));
+    TEST_ASSERT_TRUE(bridge.onPollResult(201000, false) == Action::ReleaseForR2Drop);
+    TEST_ASSERT_TRUE(bridge.tick(240000, false) == Action::StartScan);
+    TEST_ASSERT_TRUE(bridge.tick(241000, false, ScanResult::Connected) == Action::Poll);
+    emit(bridge, 242000, 1, 36, 5, 2, 0);
+    TEST_ASSERT_TRUE(bridge.sessionKind() == WorkoutKind::Walk);
+
+    // Same counters but over ten minutes without any packet: do not keep waiting for a stop.
+    Bridge quiet;
+    connect(quiet, false);
+    emit(quiet, 2000, 1, 36, 10, 100, 50);
+    emit(quiet, 200000, 1, 36, 300, 300, 80);
+    TEST_ASSERT_TRUE(quiet.endWorkout(200000));
+    TEST_ASSERT_TRUE(quiet.onPollResult(201000, false) == Action::ReleaseForR2Drop);
+    TEST_ASSERT_TRUE(quiet.tick(800000, false) == Action::StartScan);
+    TEST_ASSERT_TRUE(quiet.tick(801000, false, ScanResult::Connected) == Action::Poll);
+    emit(quiet, 801500, 1, 36, 320, 320, 82);
+    TEST_ASSERT_TRUE(quiet.sessionKind() == WorkoutKind::Walk);
+}
+
 void watch_splits_a_walk_into_a_run_then_a_new_walk_after_grace() {
     Bridge bridge;
     connect(bridge, false);
@@ -871,6 +951,9 @@ int main() {
     RUN_TEST(in_flight_scan_connects_during_watch_grace);
     RUN_TEST(in_flight_scan_is_cancelled_at_watch_grace_expiry);
     RUN_TEST(ks_fit_retries_with_a_subscription_or_a_suspended_workout);
+    RUN_TEST(ending_a_walk_waits_for_the_belt_to_stop_before_the_next_one);
+    RUN_TEST(ending_a_suspended_workout_counts_down_then_closes_at_the_drop);
+    RUN_TEST(ending_then_a_treadmill_restart_or_long_silence_starts_the_next_workout_while_running);
     RUN_TEST(no_first_status_times_out_ten_seconds_after_connection);
     RUN_TEST(valid_status_refreshes_timeout_and_silence_clears_speed);
     RUN_TEST(records_a_walk_without_the_watch_at_the_minimum_running_time);

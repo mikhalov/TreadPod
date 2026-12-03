@@ -560,6 +560,7 @@ const char* workoutEndName(WorkoutEnd reason) {
         case WorkoutEnd::R2Drop: return "r2_drop";
         case WorkoutEnd::StatusTimeout: return "status_timeout";
         case WorkoutEnd::Reboot: return "reboot";
+        case WorkoutEnd::User: return "user";
     }
     return "unknown";
 }

@@ -22,7 +22,7 @@ public sealed class BoardClientTests
     internal static string SuspendedStatusWithSession => StatusWithSession
         .Replace("\"streaming\"", "\"not found\"")
         .Replace("\"kmh\":0.5", "\"kmh\":0.0")
-        .Replace("\"steps\":258", "\"steps\":258,\"suspended\":true");
+        .Replace("\"steps\":258", "\"steps\":258,\"suspended\":true,\"resume_left_s\":462");
 
     internal static string WalkJson => WorkoutJson.TrimEnd()[..^1] + ""","kind":"walk"}""";
 
@@ -172,7 +172,7 @@ public sealed class BoardClientTests
         var board = new BoardClient(http, new Uri("http://treadpod.local"));
 
         Assert.True(await board.PollStatusAsync());
-        Assert.Equal(new BoardSession("walk", 125.75, 149.8, 258, true), board.LastStatus!.Session);
+        Assert.Equal(new BoardSession("walk", 125.75, 149.8, 258, true, 462), board.LastStatus!.Session);
 
         body = body.Replace("\"suspended\":true", "\"suspended\":false");
         Assert.True(await board.PollStatusAsync());
@@ -181,6 +181,25 @@ public sealed class BoardClientTests
         body = StatusWithSession;
         Assert.True(await board.PollStatusAsync());
         Assert.Null(board.LastStatus!.Session!.Suspended);
+        Assert.Null(board.LastStatus!.Session!.ResumeLeftS);
+    }
+
+    [Fact]
+    public async Task EndWorkoutPostsAndTreatsNoOpenWorkoutAsFailure()
+    {
+        var open = true;
+        using var http = new HttpClient(new FakeBoardHandler(request =>
+        {
+            Assert.Equal(HttpMethod.Post, request.Method);
+            Assert.Equal("/workout/end", request.RequestUri!.PathAndQuery);
+            var response = new HttpResponseMessage(open ? HttpStatusCode.Accepted : HttpStatusCode.Conflict);
+            open = false;
+            return response;
+        }));
+        var board = new BoardClient(http, new Uri("http://treadpod.local"));
+
+        Assert.True(await board.EndWorkoutAsync());
+        Assert.False(await board.EndWorkoutAsync());
     }
 
     [Fact]

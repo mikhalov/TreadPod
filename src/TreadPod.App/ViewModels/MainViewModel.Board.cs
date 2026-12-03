@@ -25,11 +25,15 @@ public sealed partial class MainViewModel
     private bool _isForgetConfirmOpen;
     private bool _forgetPending;
     private bool _forgetFailed;
+    private bool _isEndWorkoutConfirmOpen;
+    private bool _endWorkoutPending;
+    private bool _endWorkoutFailed;
     private bool _ksFitReleasePending;
     private bool _ksFitReleaseFailed;
 
     public event Func<SourceSettings, Task>? SourceChangeRequested;
     public event Action? ForgetTreadmillRequested;
+    public event Action? EndWorkoutRequested;
     public event Action<bool>? KsFitReleaseRequested;
 
     public ICommand SetPcBridgeCommand { get; }
@@ -38,6 +42,9 @@ public sealed partial class MainViewModel
     public ICommand RequestForgetTreadmillCommand { get; }
     public ICommand CancelForgetTreadmillCommand { get; }
     public ICommand ConfirmForgetTreadmillCommand { get; }
+    public ICommand RequestEndWorkoutCommand { get; }
+    public ICommand CancelEndWorkoutCommand { get; }
+    public ICommand ConfirmEndWorkoutCommand { get; }
     public ICommand ToggleKsFitReleaseCommand { get; }
 
     public SourceSettings Source => _sourceSettings;
@@ -113,6 +120,21 @@ public sealed partial class MainViewModel
     public bool ShowSuspendedBoardSession => ShowBoardSessionKind && LiveBoardStatus?.Session?.Suspended == true;
     public string BoardSessionKindText => Text.LocalizeBoardWorkoutKind(LiveBoardStatus?.Session?.Kind) +
         (ShowSuspendedBoardSession ? $" · {Text.BoardSessionLinkLost}" : "");
+    // The auto-end countdown exists only while the board waits for the treadmill after a drop.
+    public string BoardSessionText => Format(Text.BoardSessionFormat, BoardSessionKindText +
+        (ShowSuspendedBoardSession && LiveBoardStatus?.Session?.ResumeLeftS is { } left
+            ? $" · {Format(Text.BoardAutoEndFormat, $"{left / 60}:{left % 60:00}")}"
+            : ""));
+
+    public bool IsEndWorkoutConfirmOpen
+    {
+        get => _isEndWorkoutConfirmOpen;
+        private set => SetField(ref _isEndWorkoutConfirmOpen, value);
+    }
+
+    public bool CanEndWorkout => ShowBoardSessionKind && CanChangeSource && !_endWorkoutPending;
+    public string EndWorkoutButtonText => _endWorkoutPending ? Text.BoardEndingWorkout : Text.BoardEndWorkout;
+    public bool ShowEndWorkoutError => _endWorkoutFailed;
 
     public void ApplySourceSettings(SourceSettings source)
     {
@@ -137,6 +159,9 @@ public sealed partial class MainViewModel
         _boardUnreachable = false;
         _forgetPending = false;
         _forgetFailed = false;
+        _endWorkoutPending = false;
+        _endWorkoutFailed = false;
+        IsEndWorkoutConfirmOpen = false;
         _ksFitReleasePending = false;
         _ksFitReleaseFailed = false;
         IsForgetConfirmOpen = false;
@@ -145,9 +170,7 @@ public sealed partial class MainViewModel
         OnPropertyChanged(nameof(ShowForgetError));
         NotifyTreadmillProperties();
         NotifyKsFitReleaseProperties();
-        OnPropertyChanged(nameof(ShowBoardSessionKind));
-        OnPropertyChanged(nameof(ShowSuspendedBoardSession));
-        OnPropertyChanged(nameof(BoardSessionKindText));
+        NotifyBoardSessionProperties();
         _lastSnapshot = null;
         _lastSessions = [];
         _speedHistory.Clear();
@@ -242,6 +265,7 @@ public sealed partial class MainViewModel
         OnPropertyChanged(nameof(CanChangeSource));
         OnPropertyChanged(nameof(CanForgetTreadmill));
         OnPropertyChanged(nameof(CanToggleKsFitRelease));
+        OnPropertyChanged(nameof(CanEndWorkout));
     }
 
     private void NotifySourceError()
@@ -301,7 +325,8 @@ public sealed partial class MainViewModel
         SpeedText = NumberWithUnit(_boardUnreachable ? 0 : _lastBoardStatus?.Kmh, "0.0", Text.SpeedUnit);
         CadenceText = NumberWithUnit(_boardUnreachable ? 0 : _lastBoardStatus?.SpmMeasured ?? _lastBoardStatus?.Spm, "0", Text.CadenceUnit);
         var session = live?.Session;
-        StepsText = (session?.Steps ?? live?.Steps) is { } steps ? FormatThousands(steps) : Unknown;
+        // The status steps are the treadmill's own counter and are never reset, so show them only inside a workout.
+        StepsText = session?.Steps is { } steps ? FormatThousands(steps) : Unknown;
 
         var running = _currentPhase == BridgePhase.Running;
         var kmh = live?.Kmh ?? 0;
@@ -331,9 +356,13 @@ public sealed partial class MainViewModel
         OnPropertyChanged(nameof(BoardR2DropsText));
         OnPropertyChanged(nameof(TrayTooltip));
         OnPropertyChanged(nameof(CanForgetTreadmill));
-        OnPropertyChanged(nameof(ShowBoardSessionKind));
-        OnPropertyChanged(nameof(ShowSuspendedBoardSession));
-        OnPropertyChanged(nameof(BoardSessionKindText));
+        if (!ShowBoardSessionKind)
+        {
+            // Nothing left to end: a 409 because the board closed it first is not an error worth keeping.
+            IsEndWorkoutConfirmOpen = false;
+            _endWorkoutFailed = false;
+        }
+        NotifyBoardSessionProperties();
         NotifyKsFitReleaseProperties();
         NotifyPhaseChanged(previousPhase);
         NotifyToastProperties();
@@ -368,6 +397,37 @@ public sealed partial class MainViewModel
         }
         NotifyTreadmillProperties();
         OnPropertyChanged(nameof(ShowForgetError));
+    }
+
+    private void ConfirmEndWorkout()
+    {
+        if (!IsEndWorkoutConfirmOpen || !CanEndWorkout || EndWorkoutRequested is not { } end)
+        {
+            return;
+        }
+
+        _endWorkoutPending = true;
+        IsEndWorkoutConfirmOpen = false;
+        NotifyBoardSessionProperties();
+        end();
+    }
+
+    public void CompleteEndWorkout(bool ended)
+    {
+        _endWorkoutPending = false;
+        _endWorkoutFailed = !ended;
+        NotifyBoardSessionProperties();
+    }
+
+    private void NotifyBoardSessionProperties()
+    {
+        OnPropertyChanged(nameof(ShowBoardSessionKind));
+        OnPropertyChanged(nameof(ShowSuspendedBoardSession));
+        OnPropertyChanged(nameof(BoardSessionKindText));
+        OnPropertyChanged(nameof(BoardSessionText));
+        OnPropertyChanged(nameof(CanEndWorkout));
+        OnPropertyChanged(nameof(EndWorkoutButtonText));
+        OnPropertyChanged(nameof(ShowEndWorkoutError));
     }
 
     private void NotifyTreadmillProperties()

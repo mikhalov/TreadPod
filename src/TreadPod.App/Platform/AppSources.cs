@@ -30,6 +30,7 @@ public sealed class AppSources : IAsyncDisposable
     private long _nextWorkoutsAt;
     private long _nextLogAt;
     private bool _forgetRequested;
+    private bool _endWorkoutRequested;
     private bool? _ksFitReleaseRequested;
 
     public AppSources(
@@ -46,6 +47,7 @@ public sealed class AppSources : IAsyncDisposable
         _writeLog = writeLog;
         _viewModel.PropertyChanged += OnViewChanged;
         _viewModel.ForgetTreadmillRequested += RequestForget;
+        _viewModel.EndWorkoutRequested += RequestEndWorkout;
         _viewModel.KsFitReleaseRequested += RequestKsFitRelease;
     }
 
@@ -158,6 +160,15 @@ public sealed class AppSources : IAsyncDisposable
         }
     }
 
+    private void RequestEndWorkout()
+    {
+        if (_runningSource?.Mode == SourceMode.Board)
+        {
+            _endWorkoutRequested = true;
+            WakeBoard();
+        }
+    }
+
     private void RequestKsFitRelease(bool enabled)
     {
         if (_runningSource?.Mode == SourceMode.Board)
@@ -218,6 +229,19 @@ public sealed class AppSources : IAsyncDisposable
                 if (forgotten)
                 {
                     nextTreadmillAt = 0;
+                }
+            }
+
+            if (_endWorkoutRequested)
+            {
+                _endWorkoutRequested = false;
+                var ended = await board.EndWorkoutAsync(token);
+                token.ThrowIfCancellationRequested();
+                _viewModel.CompleteEndWorkout(ended);
+                if (ended)
+                {
+                    _nextWorkoutsAt = 0;
+                    WakeBoard();
                 }
             }
 
@@ -341,6 +365,7 @@ public sealed class AppSources : IAsyncDisposable
         Interlocked.Exchange(ref _resumeRequested, 0);
         _boardFeed = null;
         _forgetRequested = false;
+        _endWorkoutRequested = false;
         _ksFitReleaseRequested = null;
     }
 
@@ -357,6 +382,7 @@ public sealed class AppSources : IAsyncDisposable
         {
             _viewModel.PropertyChanged -= OnViewChanged;
             _viewModel.ForgetTreadmillRequested -= RequestForget;
+            _viewModel.EndWorkoutRequested -= RequestEndWorkout;
             _viewModel.KsFitReleaseRequested -= RequestKsFitRelease;
             await StopAsync();
             _boardWake.Dispose();

@@ -479,23 +479,41 @@ public sealed partial class MainViewModel
         foreach (var workout in _boardWorkouts)
         {
             var title = workout.StartTime is { } start
-                ? start.ToString("d MMM · HH:mm:ss", Culture)
+                ? $"{(start.LocalDateTime.Date == DateTime.Today ? Text.TodayLabel : start.ToString("d MMM", Culture))} · {start:HH:mm}"
                 : workout.StartUptimeMs is { } uptime
                     ? Format(Text.BoardWorkoutUptimeFormat, uptime / 1000.0)
                     : Unknown;
-            var duration = NumberWithUnit(workout.RunningS, "0.###", Text.SecondsUnit);
-            var steps = Format(Text.BoardWorkoutStepsFormat, workout.Steps is { } count ? FormatThousands(count) : Unknown);
             var detail = Text.LocalizeBoardEndReason(workout.EndReason) ?? Unknown;
             if (workout.Resumes is > 0)
             {
-                var gap = workout.GapS?.ToString("0.###", Culture) ?? Unknown;
+                var gap = workout.GapS is { } gapS ? HistoryFormat.Duration(gapS, Text) : Unknown;
                 detail += $" · {Format(Text.BoardWorkoutDropsFormat, workout.Resumes, gap)}";
             }
+
+            var extras = new List<string>();
+            if (workout.Steps is > 0 and var steps)
+            {
+                extras.Add(Format(Text.BoardWorkoutStepsFormat, FormatThousands(steps)));
+            }
+            if (workout.AvgSpm is > 0 and var spm)
+            {
+                extras.Add(Format(Text.HistoryCadenceFormat, Math.Round(spm, MidpointRounding.AwayFromZero)));
+            }
+            if (workout.MaxKmh is > 0 and var max)
+            {
+                extras.Add(Format(Text.HistoryMaxSpeedFormat, HistoryFormat.Speed(max, Text, Culture)));
+            }
+
+            var pace = workout.AvgKmh is { } avg ? HistoryFormat.Pace(avg, Text) : null;
             Sessions.Add(new SessionItemViewModel(
+                Text.LocalizeBoardWorkoutKind(workout.Kind),
+                workout.Kind == "walk",
                 title,
-                $"{Text.LocalizeBoardWorkoutKind(workout.Kind)} · {duration} · {steps}",
-                NumberWithUnit(workout.DistanceMIntegrated, "0.##", Text.MetersUnit),
-                Format(Text.BoardAverageFormat, NumberWithUnit(workout.AvgKmh, "0.##", Text.SpeedUnit)),
+                workout.DistanceMIntegrated is { } meters ? HistoryFormat.Distance(meters, Text, Culture) : Unknown,
+                workout.RunningS is { } seconds ? HistoryFormat.Duration(seconds, Text) : Unknown,
+                pace ?? Unknown,
+                pace is not null ? $"({HistoryFormat.Speed(workout.AvgKmh!.Value, Text, Culture)})" : null,
+                string.Join(" · ", extras),
                 detail));
         }
 

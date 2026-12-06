@@ -422,18 +422,41 @@
                             BorderThickness="1"
                             CornerRadius="12"
                             Padding="12,10">
-                      <Grid ColumnDefinitions="*,Auto">
-                        <StackPanel Grid.Column="0" Spacing="2">
-                          <TextBlock Text="{Binding Title}" FontSize="12" FontWeight="SemiBold" Foreground="#F4F4F5" />
-                          <TextBlock Text="{Binding Subtitle}" FontSize="12" Foreground="#A1A1AA" TextWrapping="Wrap" />
-                          <TextBlock Text="{Binding EndReason}" IsVisible="{Binding HasEndReason}"
-                                     FontSize="12" Foreground="#A1A1AA" TextWrapping="Wrap" />
+                      <StackPanel Spacing="8">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                          <Border CornerRadius="6" Padding="7,1" VerticalAlignment="Center"
+                                  Classes="kind" Classes.walk="{Binding IsWalk}">
+                            <Border.Styles>
+                              <Style Selector="Border.kind">
+                                <Setter Property="Background" Value="#2410B981" />
+                              </Style>
+                              <Style Selector="Border.kind > TextBlock">
+                                <Setter Property="Foreground" Value="#34D399" />
+                              </Style>
+                              <Style Selector="Border.kind.walk">
+                                <Setter Property="Background" Value="#2438BDF8" />
+                              </Style>
+                              <Style Selector="Border.kind.walk > TextBlock">
+                                <Setter Property="Foreground" Value="#7DD3FC" />
+                              </Style>
+                            </Border.Styles>
+                            <TextBlock Text="{Binding Kind}" FontSize="11" FontWeight="SemiBold" />
+                          </Border>
+                          <TextBlock Text="{Binding Title}" FontSize="12" Foreground="#D4D4D8" VerticalAlignment="Center" />
                         </StackPanel>
-                        <StackPanel Grid.Column="1" HorizontalAlignment="Right" Spacing="2">
-                          <TextBlock Text="{Binding DistanceText}" FontSize="14" FontWeight="Bold" Foreground="#FFFFFF" HorizontalAlignment="Right" />
-                          <TextBlock Text="{Binding RateText}" FontSize="12" Foreground="#A1A1AA" HorizontalAlignment="Right" />
-                        </StackPanel>
-                      </Grid>
+                        <Grid ColumnDefinitions="*,*,*" ColumnSpacing="6">
+                          <TextBlock Grid.Column="0" Text="{Binding DistanceText}" FontSize="15" FontWeight="Bold" Foreground="#FFFFFF" />
+                          <TextBlock Grid.Column="1" Text="{Binding DurationText}" FontSize="15" FontWeight="Bold" Foreground="#FFFFFF" />
+                          <StackPanel Grid.Column="2" Spacing="1">
+                            <TextBlock Text="{Binding PaceText}" FontSize="15" FontWeight="Bold" Foreground="#FFFFFF" />
+                            <TextBlock Text="{Binding SpeedText}" IsVisible="{Binding HasSpeed}" FontSize="11" Foreground="#A1A1AA" />
+                          </StackPanel>
+                        </Grid>
+                        <TextBlock Text="{Binding DetailsText}" IsVisible="{Binding HasDetails}"
+                                   FontSize="11" Foreground="#A1A1AA" TextWrapping="Wrap" />
+                        <TextBlock Text="{Binding EndReason}" IsVisible="{Binding HasEndReason}"
+                                   FontSize="11" Foreground="#71717A" TextWrapping="Wrap" />
+                      </StackPanel>
                     </Border>
                   </DataTemplate>
                 </ItemsControl.ItemTemplate>

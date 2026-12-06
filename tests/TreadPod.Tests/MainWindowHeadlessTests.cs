@@ -179,11 +179,15 @@ public sealed class MainWindowHeadlessTests
                 await WaitForUiAsync(() => vm.HasSessions);
                 Assert.Equal(2, vm.Sessions.Count);
                 var workout = vm.Sessions[0];
-                Assert.Contains("20:14:56", workout.Title);
-                Assert.Equal("Walk · 68.153 s · 94 steps", workout.Subtitle);
-                Assert.StartsWith("Run · ", vm.Sessions[1].Subtitle);
-                Assert.Equal("55.32 m", workout.DistanceText);
-                Assert.Equal("Avg. 2.92 km/h", workout.RateText);
+                Assert.EndsWith(" · 20:14", workout.Title);
+                Assert.Equal("Walk", workout.Kind);
+                Assert.True(workout.IsWalk);
+                Assert.Equal("Run", vm.Sessions[1].Kind);
+                Assert.Equal("1 min 8 s", workout.DurationText);
+                Assert.Equal("55 m", workout.DistanceText);
+                Assert.Equal("20:33 /km", workout.PaceText);
+                Assert.Equal("(2.9 km/h)", workout.SpeedText);
+                Assert.Equal("94 steps · 83 spm · max 3 km/h", workout.DetailsText);
                 Assert.Equal("watch disconnected", workout.EndReason);
                 SaveFrame(window, "08_board_history.png");
 
@@ -442,5 +446,36 @@ public sealed class MainWindowHeadlessTests
         Assert.Equal("годинник зберіг", UiStrings.Uk.LocalizeReleaseReason("watch saved"));
         Assert.Equal("простій 3 хв", UiStrings.Uk.LocalizeReleaseReason("3 min idle"));
         Assert.Equal("R2 відключилась", UiStrings.Uk.LocalizeReleaseReason("R2 disconnected"));
+    }
+
+    [AvaloniaFact]
+    public void HistoryCardsShowRoundedUnitsPaceAndDetails()
+    {
+        Directory.CreateDirectory(ScreenshotDir);
+        var vm = new MainViewModel(initialLanguage: AppLanguage.Uk);
+        var window = new MainWindow { DataContext = vm };
+        window.Show();
+        var kyiv = TimeSpan.FromHours(2);
+        // Real board workouts from 2026-12-03/06, plus one with link drops.
+        vm.SetBoardWorkouts(
+        [
+            new BoardWorkout(new DateTimeOffset(2026, 12, 6, 15, 59, 48, kyiv), null, null, null, 3722.288, 7355.51, null, null,
+                8002, 7.11, 12.0, 128.36, "user", "run"),
+            new BoardWorkout(new DateTimeOffset(2026, 12, 6, 15, 44, 43, kyiv), null, null, null, 858.226, 819.34, null, null,
+                1273, 3.44, 4.0, 88.88, "user", "walk"),
+            new BoardWorkout(new DateTimeOffset(2026, 12, 3, 17, 5, 36, kyiv), null, null, null, 7180.165, 6961.56, null, null,
+                10598, 3.49, 6.0, 91.35, "r2_drop", "walk", Resumes: 2, GapS: 74.4)
+        ]);
+        vm.SelectHistoryTabCommand.Execute(null);
+        FlushUi();
+
+        var run = vm.Sessions[0];
+        Assert.Equal(("Біг", "7,36 км", "1 год 2 хв", "8:26 /км", "(7,1 км/год)"),
+            (run.Kind, run.DistanceText, run.DurationText, run.PaceText, run.SpeedText));
+        Assert.Equal("8 002 кроків · 128 кр/хв · макс 12 км/год", run.DetailsText);
+        Assert.Equal(("819 м", "14 хв 18 с"), (vm.Sessions[1].DistanceText, vm.Sessions[1].DurationText));
+        Assert.Equal("2 год", vm.Sessions[2].DurationText);
+        Assert.Equal("доріжка відключилася · 2 обривів, 1 хв 14 с без зв'язку", vm.Sessions[2].EndReason);
+        SaveFrame(window, "09_history_cards_uk.png");
     }
 }

@@ -33,13 +33,19 @@ public sealed class RelayCommand : ICommand
 }
 
 public sealed record SessionItemViewModel(
+    string Kind,
+    bool IsWalk,
     string Title,
-    string Subtitle,
     string DistanceText,
-    string RateText,
+    string DurationText,
+    string PaceText,
+    string? SpeedText,
+    string? DetailsText,
     string? EndReason = null)
 {
-    public bool HasEndReason => EndReason is not null;
+    public bool HasSpeed => SpeedText is not null;
+    public bool HasDetails => !string.IsNullOrEmpty(DetailsText);
+    public bool HasEndReason => !string.IsNullOrEmpty(EndReason);
 }
 
 public sealed partial class MainViewModel : INotifyPropertyChanged
@@ -574,12 +580,18 @@ public sealed partial class MainViewModel : INotifyPropertyChanged
                 ? Text.TodayLabel
                 : localStart.ToString("d MMM", culture);
             var title = $"{datePart} · {localStart:HH:mm}";
-            var mins = Math.Max(1, (int)Math.Round(r.DurationSeconds / 60.0));
-            var reason = Text.LocalizeReleaseReason(r.ReleaseReason);
-            var subtitle = $"{mins} {Text.MinUnit} · {reason}";
-            var distance = string.Create(CultureInfo.InvariantCulture, $"{r.DistanceKm:0.00} {Text.DistanceUnit}");
-            var pace = RscProtocol.FormatPace(r.AvgSpeedKmh, Text.PaceUnit);
-            Sessions.Add(new SessionItemViewModel(title, subtitle, distance, pace));
+            var pace = HistoryFormat.Pace(r.AvgSpeedKmh, Text);
+            var steps = r.Steps > 0 ? string.Format(culture, Text.BoardWorkoutStepsFormat, FormatThousands(r.Steps)) : null;
+            Sessions.Add(new SessionItemViewModel(
+                Text.BoardWorkoutRun,
+                false,
+                title,
+                HistoryFormat.Distance(r.DistanceKm * 1000.0, Text, culture),
+                HistoryFormat.Duration(r.DurationSeconds, Text),
+                pace ?? HistoryFormat.Speed(r.AvgSpeedKmh, Text, culture),
+                pace is null ? null : $"({HistoryFormat.Speed(r.AvgSpeedKmh, Text, culture)})",
+                steps,
+                Text.LocalizeReleaseReason(r.ReleaseReason)));
         }
 
         OnPropertyChanged(nameof(HasSessions));

@@ -119,7 +119,9 @@ public sealed class UiStrings
     public required string BoardWorkoutUptimeFormat { get; init; }
     public required string BoardWorkoutStepsFormat { get; init; }
     public required string BoardWorkoutDropsFormat { get; init; }
-    public required string BoardAverageFormat { get; init; }
+    public required string HourUnit { get; init; }
+    public required string HistoryCadenceFormat { get; init; }
+    public required string HistoryMaxSpeedFormat { get; init; }
     public required string BoardWorkoutWalk { get; init; }
     public required string BoardWorkoutRun { get; init; }
     public required string BoardSessionLinkLost { get; init; }
@@ -287,8 +289,10 @@ public sealed class UiStrings
         SignalUnit = "dBm",
         BoardWorkoutUptimeFormat = "Uptime {0:0.###} s",
         BoardWorkoutStepsFormat = "{0} steps",
-        BoardWorkoutDropsFormat = "{0} drops, {1} s without link",
-        BoardAverageFormat = "Avg. {0}",
+        BoardWorkoutDropsFormat = "{0} drops, {1} without link",
+        HourUnit = "h",
+        HistoryCadenceFormat = "{0} spm",
+        HistoryMaxSpeedFormat = "max {0}",
         BoardWorkoutWalk = "Walk",
         BoardWorkoutRun = "Run",
         BoardSessionLinkLost = "treadmill link lost",
@@ -431,8 +435,10 @@ public sealed class UiStrings
         SignalUnit = "дБм",
         BoardWorkoutUptimeFormat = "Час роботи {0:0.###} с",
         BoardWorkoutStepsFormat = "{0} кроків",
-        BoardWorkoutDropsFormat = "{0} обривів, {1} с без зв'язку",
-        BoardAverageFormat = "Сер. {0}",
+        BoardWorkoutDropsFormat = "{0} обривів, {1} без зв'язку",
+        HourUnit = "год",
+        HistoryCadenceFormat = "{0} кр/хв",
+        HistoryMaxSpeedFormat = "макс {0}",
         BoardWorkoutWalk = "Ходьба",
         BoardWorkoutRun = "Біг",
         BoardSessionLinkLost = "немає зв'язку з доріжкою",

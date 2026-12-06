@@ -122,12 +122,12 @@ public sealed class BoardClientTests
 
         var english = new MainViewModel(initialLanguage: AppLanguage.En);
         english.SetBoardWorkouts(workouts);
-        Assert.Equal("board restarted · 2 drops, 12.5 s without link", english.Sessions[0].EndReason);
+        Assert.Equal("board restarted · 2 drops, 13 s without link", english.Sessions[0].EndReason);
         Assert.Equal("future_reason", english.Sessions[1].EndReason);
 
         var ukrainian = new MainViewModel(initialLanguage: AppLanguage.Uk);
         ukrainian.SetBoardWorkouts(workouts);
-        Assert.Equal("перезавантаження плати · 2 обривів, 12,5 с без зв'язку", ukrainian.Sessions[0].EndReason);
+        Assert.Equal("перезавантаження плати · 2 обривів, 13 с без зв'язку", ukrainian.Sessions[0].EndReason);
     }
 
     [Fact]

@@ -204,17 +204,25 @@ public sealed class AppSources : IAsyncDisposable
 
             if (Environment.TickCount64 >= nextStatusAt)
             {
-                nextStatusAt = Environment.TickCount64 + 1_000;
                 var previous = board.LastStatus;
-                await board.PollStatusAsync(token);
+                var ok = await board.PollStatusAsync(token);
                 token.ThrowIfCancellationRequested();
+                // Schedule after the response arrives so slow polls never trigger catch-up bursts.
+                var backoffMs = ok || board.ConsecutiveStatusFailures < 2
+                    ? 1_000
+                    : Math.Min(5_000, 1_000 * (1 << Math.Min(board.ConsecutiveStatusFailures - 1, 3)));
+                nextStatusAt = Environment.TickCount64 + backoffMs;
+                if (!ok && board.LastError is { } error)
+                {
+                    _writeLog?.Invoke($"Board poll failed: {error}");
+                }
                 _viewModel.ApplyBoardStatus(board.LastStatus, board.IsUnreachable);
                 if (releaseSaved is { } saved)
                 {
                     _viewModel.CompleteKsFitRelease(saved);
                 }
-                if (board.LastStatus?.R2Connects != previous?.R2Connects ||
-                    board.LastStatus?.UptimeMs < previous?.UptimeMs)
+                if (ok && (board.LastStatus?.R2Connects != previous?.R2Connects ||
+                    board.LastStatus?.UptimeMs < previous?.UptimeMs))
                 {
                     nextTreadmillAt = 0;
                 }
@@ -245,43 +253,61 @@ public sealed class AppSources : IAsyncDisposable
                 }
             }
 
-            if (Environment.TickCount64 >= _nextWorkoutsAt)
+            // Defer nonessential GET requests while status probes are failing.
+            var healthy = board.ConsecutiveStatusFailures == 0;
+            if (healthy && Environment.TickCount64 >= _nextWorkoutsAt)
             {
-                _nextWorkoutsAt = Environment.TickCount64 + WorkoutRefreshMs;
                 var workouts = await board.GetWorkoutsAsync(token);
                 token.ThrowIfCancellationRequested();
+                _nextWorkoutsAt = Environment.TickCount64 + WorkoutRefreshMs;
                 if (workouts is not null)
                 {
                     _viewModel.SetBoardWorkouts(workouts);
                 }
+                else if (board.LastError is { } error)
+                {
+                    _writeLog?.Invoke($"Board workouts failed: {error}");
+                }
             }
 
-            if (_boardFeed == "log" && Environment.TickCount64 >= _nextLogAt)
+            if (healthy && _boardFeed == "log" && Environment.TickCount64 >= _nextLogAt)
             {
-                _nextLogAt = Environment.TickCount64 + 5_000;
                 var log = await board.GetLogAsync(token);
                 token.ThrowIfCancellationRequested();
+                _nextLogAt = Environment.TickCount64 + 5_000;
                 if (log is not null && !_viewModel.LogEntries.SequenceEqual(log))
                 {
                     _viewModel.SetLogs(log);
                 }
+                else if (log is null && board.LastError is { } error)
+                {
+                    _writeLog?.Invoke($"Board log failed: {error}");
+                }
             }
 
-            if (Environment.TickCount64 >= nextTreadmillAt)
+            if (healthy && Environment.TickCount64 >= nextTreadmillAt)
             {
-                nextTreadmillAt = Environment.TickCount64 + 60_000;
                 var treadmill = await board.GetTreadmillAsync(token);
                 token.ThrowIfCancellationRequested();
+                nextTreadmillAt = Environment.TickCount64 + 60_000;
                 if (treadmill is not null)
                 {
                     _viewModel.ApplyBoardTreadmill(treadmill);
                 }
+                else if (board.LastError is { } error)
+                {
+                    _writeLog?.Invoke($"Board treadmill failed: {error}");
+                }
             }
 
-            var nextPollAt = Math.Min(Math.Min(nextStatusAt, nextTreadmillAt), _nextWorkoutsAt);
-            if (_boardFeed == "log")
+            var nextPollAt = nextStatusAt;
+            if (healthy)
             {
-                nextPollAt = Math.Min(nextPollAt, _nextLogAt);
+                nextPollAt = Math.Min(Math.Min(nextPollAt, nextTreadmillAt), _nextWorkoutsAt);
+                if (_boardFeed == "log")
+                {
+                    nextPollAt = Math.Min(nextPollAt, _nextLogAt);
+                }
             }
             var delay = TimeSpan.FromMilliseconds(Math.Max(0, nextPollAt - Environment.TickCount64));
             await _boardWake.WaitAsync(delay, token);

@@ -1,14 +1,18 @@
 #include "Telemetry.h"
 
+#include <HttpStream.h>
 #include <LittleFS.h>
 #include <NimBLEAddress.h>
 #include <Preferences.h>
 #include <WebServer.h>
 #include <cJSON.h>
 #include <esp_attr.h>
+#include <esp_heap_caps.h>
+#include <esp_littlefs.h>
 #include <esp_system.h>
 #include <esp_timer.h>
 #include <freertos/queue.h>
+#include <lwip/sockets.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -36,8 +40,13 @@ constexpr TimeMs kFlushIntervalMs = 30000;
 constexpr TimeMs kCheckpointIntervalMs = 60000;
 constexpr TimeMs kRetryIntervalMs = 1000;
 constexpr char kMountPoint[] = "/littlefs";
+constexpr char kLittleFsLabel[] = "spiffs";
 constexpr char kOpenWorkout[] = "/littlefs/open_workout.json";
 constexpr char kOpenWorkoutTemp[] = "/littlefs/open_workout.tmp";
+constexpr size_t kHttpScratchSize = 1024;
+constexpr size_t kLogScanScratchSize = 256;
+constexpr uint64_t kHttpIdleTimeoutMs = 2000;
+constexpr uint64_t kHttpTotalTimeoutMs = 8000;
 
 struct Archive {
     const char* current;
@@ -96,6 +105,21 @@ LogEvent events[kEventCount];
 portMUX_TYPE eventLock = portMUX_INITIALIZER_UNLOCKED;
 uint64_t eventCount = 0;
 uint64_t savedEvents = 0;
+uint64_t eventOverwritten = 0;
+uint32_t eventPendingHwm = 0;
+std::atomic<uint32_t> allocFailCount{0};
+std::atomic<uint32_t> allocFailLastSize{0};
+std::atomic<uint32_t> allocFailLastCaps{0};
+std::atomic<uint32_t> httpWriteFailures{0};
+std::atomic<uint32_t> httpWriteTimeouts{0};
+std::atomic<uint32_t> httpShortWrites{0};
+std::atomic<uint64_t> httpStreamBytes{0};
+std::atomic<uint32_t> httpLastDoneMs{0};
+std::atomic<uint32_t> httpLastResponseMs{0};
+std::atomic<uint32_t> httpMaxResponseMs{0};
+std::atomic<int> httpLastStatusCode{0};
+// Shared scratch buffer used exclusively on the Wi-Fi HTTP task.
+alignas(4) char httpScratch[kHttpScratchSize];
 StaticQueue_t workoutQueueControl;
 alignas(WorkoutRecord) uint8_t workoutQueueData[kWorkoutQueueSize * sizeof(WorkoutRecord)];
 QueueHandle_t workoutQueue = nullptr;
@@ -145,9 +169,22 @@ bool saveBootHistory() {
     return bootNvsReady && bootPreferences.putBytes(kBootHistoryKey, &boots, sizeof(boots)) == sizeof(boots);
 }
 
+void IRAM_ATTR onAllocFailed(size_t size, uint32_t caps, const char*) {
+    allocFailCount.fetch_add(1, std::memory_order_relaxed);
+    allocFailLastSize.store(static_cast<uint32_t>(size), std::memory_order_relaxed);
+    allocFailLastCaps.store(caps, std::memory_order_relaxed);
+}
+
 void addEvent(const LogEvent& event, bool urgent, bool retain = true) {
     portENTER_CRITICAL(&eventLock);
+    if (eventCount - savedEvents >= kEventCount) {
+        ++eventOverwritten;
+    }
     events[eventCount++ % kEventCount] = event;
+    const auto pending = static_cast<uint32_t>(std::min<uint64_t>(eventCount - savedEvents, kEventCount));
+    if (pending > eventPendingHwm) {
+        eventPendingHwm = pending;
+    }
     if (retain) {
         auto& entry = retainedEvents[retainedSequence++ % kRetainedLines];
         // Invalidate only this slot until the payload and its metadata are complete.
@@ -408,13 +445,25 @@ bool recoverCheckpoint() {
         return errno == ENOENT;
     }
     char line[kWorkoutLineSize];
-    using Json = std::unique_ptr<cJSON, decltype(&cJSON_Delete)>;
-    Json json(std::fgets(line, sizeof(line), file.get()) && lineLength(line) ?
-              cJSON_ParseWithOpts(line, nullptr, true) : nullptr, cJSON_Delete);
-    if (std::ferror(file.get())) {
+    const bool readOk = std::fgets(line, sizeof(line), file.get()) != nullptr;
+    const bool ioError = std::ferror(file.get()) != 0;
+    // Always close the file handle before allocating cJSON objects.
+    file.reset();
+    if (ioError) {
         return false;
     }
-    file.reset();
+    const size_t length = readOk ? lineLength(line) : 0;
+    const uint32_t allocBefore = allocFailCount.load(std::memory_order_relaxed);
+    using Json = std::unique_ptr<cJSON, decltype(&cJSON_Delete)>;
+    Json json(length ? cJSON_ParseWithOpts(line, nullptr, true) : nullptr, cJSON_Delete);
+    if (length && !json) {
+        const bool allocFailed = allocFailCount.load(std::memory_order_relaxed) != allocBefore;
+        const bool oomSuspected = allocFailed || esp_get_free_heap_size() < 4096 ||
+                                  (looksLikeJsonObjectLine(line, length) && cJSON_GetErrorPtr() == nullptr);
+        if (oomSuspected) {
+            return false;
+        }
+    }
     const auto get = [&json](const char* name) { return cJSON_GetObjectItemCaseSensitive(json.get(), name); };
     const auto* kind = cJSON_GetStringValue(get("kind"));
     const double running = cJSON_GetNumberValue(get("running_s"));
@@ -442,9 +491,9 @@ bool recoverCheckpoint() {
             if (!cJSON_PrintPreallocated(json.get(), line, sizeof(line) - 1, false)) {
                 return false;
             }
-            const auto length = std::strlen(line);
-            line[length] = '\n';
-            if (!appendWorkoutLine(line, length + 1)) {
+            const auto outLength = std::strlen(line);
+            line[outLength] = '\n';
+            if (!appendWorkoutLine(line, outLength + 1)) {
                 return false;
             }
             outcome = "saved (reboot)";
@@ -457,50 +506,124 @@ bool recoverCheckpoint() {
     return true;
 }
 
-size_t readLimit(WebServer& server, const char* name, size_t available) {
+const char* httpReasonPhrase(int code) {
+    switch (code) {
+        case 200: return "OK";
+        case 202: return "Accepted";
+        case 204: return "No Content";
+        case 400: return "Bad Request";
+        case 409: return "Conflict";
+        case 500: return "Internal Server Error";
+        case 503: return "Service Unavailable";
+        default: return "OK";
+    }
+}
+
+WriteResult socketWrite(int fd, const char* data, size_t len) {
+    if (fd < 0) {
+        return {WriteStatus::Failed, 0};
+    }
+    const ssize_t sent = ::lwip_send(fd, data, len, MSG_DONTWAIT);
+    if (sent > 0) {
+        return {WriteStatus::Ok, static_cast<size_t>(sent)};
+    }
+    if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        return {WriteStatus::WouldBlock, 0};
+    }
+    return {WriteStatus::Failed, 0};
+}
+
+void recordHttpCompletion(uint64_t startMs, int statusCode, const HttpStreamMetrics& metrics) {
+    const uint64_t now = nowMs();
+    const auto elapsed = static_cast<uint32_t>(now >= startMs ? now - startMs : 0);
+    httpLastDoneMs.store(static_cast<uint32_t>(now), std::memory_order_relaxed);
+    httpLastResponseMs.store(elapsed, std::memory_order_relaxed);
+    uint32_t prevMax = httpMaxResponseMs.load(std::memory_order_relaxed);
+    while (elapsed > prevMax && !httpMaxResponseMs.compare_exchange_weak(prevMax, elapsed, std::memory_order_relaxed)) {
+    }
+    httpLastStatusCode.store(statusCode, std::memory_order_relaxed);
+    httpStreamBytes.fetch_add(metrics.bytesSent, std::memory_order_relaxed);
+    httpShortWrites.fetch_add(metrics.shortWrites, std::memory_order_relaxed);
+    if (metrics.failed) {
+        httpWriteFailures.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (metrics.timedOut) {
+        httpWriteTimeouts.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+bool sendChunkedHeader(int fd, int code, const char* contentType, uint64_t startMs, HttpStreamMetrics& metrics,
+                       bool keepAlive) {
+    char header[224];
+    const char* conn = keepAlive ? "keep-alive\r\nKeep-Alive: timeout=15" : "close";
+    const int n = std::snprintf(header, sizeof(header),
+                                "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nAccept-Ranges: none\r\n"
+                                "Transfer-Encoding: chunked\r\nConnection: %s\r\n\r\n",
+                                code, httpReasonPhrase(code), contentType, conn);
+    if (n <= 0 || static_cast<size_t>(n) >= sizeof(header)) {
+        metrics.failed = true;
+        return false;
+    }
+    auto writeFn = [fd](const char* d, size_t l) { return socketWrite(fd, d, l); };
+    auto nowFn = []() { return static_cast<uint64_t>(nowMs()); };
+    auto yieldFn = []() { vTaskDelay(pdMS_TO_TICKS(5)); };
+    return writeAllBounded(header, static_cast<size_t>(n), startMs, kHttpIdleTimeoutMs, kHttpTotalTimeoutMs,
+                           writeFn, nowFn, yieldFn, metrics);
+}
+
+size_t readLimit(WebServer& server, const char* name, size_t available, bool* hasExplicitLimit = nullptr) {
     const String arg = server.arg(name);
-    if (arg.length() == 0) {
-        return available;
-    }
-    size_t value = 0;
-    for (unsigned i = 0; i < arg.length(); ++i) {
-        if (arg[i] < '0' || arg[i] > '9') {
-            return available;
-        }
-        value = std::min(available, value * 10 + (arg[i] - '0'));
-    }
-    return value;
-}
-
-size_t countLogLines(FILE* file) {
-    char line[kLogLineSize];
-    size_t count = 0;
-    while (file && std::fgets(line, sizeof(line), file)) {
-        count += lineLength(line) != 0;
-    }
-    return count;
-}
-
-void sendLogTail(WebServer& server, FILE* file, size_t skip) {
-    if (!file) {
-        return;
-    }
-    std::rewind(file);
-    char line[kLogLineSize];
-    while (server.client().connected() && std::fgets(line, sizeof(line), file)) {
-        const auto length = lineLength(line);
-        if (length && skip) {
-            --skip;
-        } else if (length) {
-            server.sendContent(line, length);
+    if (hasExplicitLimit) {
+        *hasExplicitLimit = arg.length() > 0;
+        if (arg.length() > 0) {
+            for (unsigned i = 0; i < arg.length(); ++i) {
+                if (arg[i] < '0' || arg[i] > '9') {
+                    *hasExplicitLimit = false;
+                    break;
+                }
+            }
         }
     }
+    return parseByteLimit(arg.c_str(), available);
 }
 
-void sendWorkoutFile(WebServer& server, const char* path, size_t& remaining, bool& comma) {
+size_t fileSizeOf(const char* path) {
+    struct stat info{};
+    if (::stat(path, &info) != 0 || info.st_size < 0) {
+        return 0;
+    }
+    return static_cast<size_t>(info.st_size);
+}
+
+template <typename WriteFn, typename NowFn, typename YieldFn>
+bool streamLogFileFrom(const char* path, size_t offset, ChunkedWriter& writer,
+                       WriteFn&& writeFn, NowFn&& nowFn, YieldFn&& yieldFn) {
     auto file = openFile(path, "rb");
-    if (!file || !remaining) {
-        return;
+    if (!file) {
+        return true;
+    }
+    if (offset > 0 && std::fseek(file.get(), static_cast<long>(offset), SEEK_SET) != 0) {
+        return true;
+    }
+    char line[kLogLineSize];
+    while (std::fgets(line, sizeof(line), file.get())) {
+        const auto length = lineLength(line);
+        if (length > 1 && !writer.write(line, length, writeFn, nowFn, yieldFn)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+template <typename WriteFn, typename NowFn, typename YieldFn>
+bool sendWorkoutFile(const char* path, size_t& remaining, bool& comma, ChunkedWriter& writer,
+                     WriteFn&& writeFn, NowFn&& nowFn, YieldFn&& yieldFn) {
+    if (!remaining) {
+        return true;
+    }
+    auto file = openFile(path, "rb");
+    if (!file) {
+        return true;
     }
     // Each segment fits in a 16-bit file offset. Reuse this index on the HTTP task.
     static uint16_t offsets[kWorkoutLimit];
@@ -510,10 +633,10 @@ void sendWorkoutFile(WebServer& server, const char* path, size_t& remaining, boo
          offset = std::ftell(file.get())) {
         const auto length = lineLength(line);
         if (length >= 3 && line[0] == '{' && line[length - 2] == '}') {
-            offsets[count++] = offset;
+            offsets[count++] = static_cast<uint16_t>(offset);
         }
     }
-    while (count && remaining && server.client().connected()) {
+    while (count && remaining) {
         if (std::fseek(file.get(), offsets[--count], SEEK_SET) != 0 || !std::fgets(line, sizeof(line), file.get())) {
             break;
         }
@@ -521,13 +644,16 @@ void sendWorkoutFile(WebServer& server, const char* path, size_t& remaining, boo
         if (!length) {
             break;
         }
-        if (comma) {
-            server.sendContent(",", 1);
+        if (comma && !writer.write(",", 1, writeFn, nowFn, yieldFn)) {
+            return false;
         }
-        server.sendContent(line, length - 1);
+        if (!writer.write(line, length - 1, writeFn, nowFn, yieldFn)) {
+            return false;
+        }
         comma = true;
         --remaining;
     }
+    return true;
 }
 
 }  // namespace
@@ -567,6 +693,76 @@ const char* workoutEndName(WorkoutEnd reason) {
 
 const char* workoutKindName(WorkoutKind kind) {
     return kind == WorkoutKind::Walk ? "walk" : "run";
+}
+
+void registerAllocFailedHook() {
+    heap_caps_register_failed_alloc_callback(onAllocFailed);
+}
+
+AllocDiag allocDiag() {
+    return {
+        allocFailCount.load(std::memory_order_relaxed),
+        allocFailLastSize.load(std::memory_order_relaxed),
+        allocFailLastCaps.load(std::memory_order_relaxed),
+    };
+}
+
+LogRingDiag logRingDiag() {
+    portENTER_CRITICAL(&eventLock);
+    const LogRingDiag diag{
+        eventCount,
+        std::min<uint64_t>(eventCount - savedEvents, kEventCount),
+        eventOverwritten,
+        eventPendingHwm,
+    };
+    portEXIT_CRITICAL(&eventLock);
+    return diag;
+}
+
+HttpDiag httpDiag() {
+    return {
+        httpWriteFailures.load(std::memory_order_relaxed),
+        httpWriteTimeouts.load(std::memory_order_relaxed),
+        httpShortWrites.load(std::memory_order_relaxed),
+        httpStreamBytes.load(std::memory_order_relaxed),
+        httpLastDoneMs.load(std::memory_order_relaxed),
+        httpLastResponseMs.load(std::memory_order_relaxed),
+        httpMaxResponseMs.load(std::memory_order_relaxed),
+        httpLastStatusCode.load(std::memory_order_relaxed),
+    };
+}
+
+bool sendFixedHttpResponse(WebServer& server, int code, const char* contentType, const char* body, size_t len,
+                           bool keepAlive) {
+    const uint64_t startMs = nowMs();
+    auto client = server.client();
+    const int fd = client.fd();
+    HttpStreamMetrics metrics{};
+    char header[224];
+    const char* conn = keepAlive ? "keep-alive\r\nKeep-Alive: timeout=15" : "close";
+    const int n = std::snprintf(header, sizeof(header),
+                                "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
+                                "Connection: %s\r\n\r\n",
+                                code, httpReasonPhrase(code), contentType, len, conn);
+    bool ok = n > 0 && static_cast<size_t>(n) < sizeof(header);
+    auto writeFn = [fd](const char* d, size_t l) { return socketWrite(fd, d, l); };
+    auto nowFn = []() { return static_cast<uint64_t>(nowMs()); };
+    auto yieldFn = []() { vTaskDelay(pdMS_TO_TICKS(5)); };
+    if (ok) {
+        ok = writeAllBounded(header, static_cast<size_t>(n), startMs, kHttpIdleTimeoutMs, kHttpTotalTimeoutMs,
+                             writeFn, nowFn, yieldFn, metrics);
+    } else {
+        metrics.failed = true;
+    }
+    if (ok && len > 0) {
+        ok = writeAllBounded(body, len, startMs, kHttpIdleTimeoutMs, kHttpTotalTimeoutMs,
+                             writeFn, nowFn, yieldFn, metrics);
+    }
+    if (!ok) {
+        client.stop();
+    }
+    recordHttpCompletion(startMs, code, metrics);
+    return ok;
 }
 
 void initTelemetry() {
@@ -636,7 +832,7 @@ void rememberTreadmill(const TreadmillCandidate& candidate, uint32_t searchRevis
     }
 }
 
-void sendTreadmill(WebServer& server) {
+bool sendTreadmill(WebServer& server, bool keepAlive) {
     const auto binding = treadmillBinding();
     auto* json = cJSON_CreateObject();
     const auto* saved = binding.saved
@@ -645,10 +841,12 @@ void sendTreadmill(WebServer& server) {
     auto* body = saved && cJSON_AddStringToObject(json, "name", binding.name.c_str()) ? cJSON_PrintUnformatted(json) : nullptr;
     cJSON_Delete(json);
     if (body) {
-        server.send(200, "application/json", body);
+        const bool ok = sendFixedHttpResponse(server, 200, "application/json", body, std::strlen(body), keepAlive);
         cJSON_free(body);
+        return ok;
     } else {
         server.send(500);
+        return false;
     }
 }
 
@@ -807,12 +1005,23 @@ void formatBootStatus(char (&value)[128]) {
                   static_cast<unsigned>(boots.count), resetName(boot.reason), uptime);
 }
 
-void sendBoots(WebServer& server) {
-    server.setContentLength(CONTENT_LENGTH_UNKNOWN);
-    server.send(200, "application/json", "");
-    server.sendContent("[", 1);
+bool sendBoots(WebServer& server, bool keepAlive) {
+    const uint64_t startMs = nowMs();
+    auto client = server.client();
+    const int fd = client.fd();
+    HttpStreamMetrics headerMetrics{};
+    if (!sendChunkedHeader(fd, 200, "application/json", startMs, headerMetrics, keepAlive)) {
+        client.stop();
+        recordHttpCompletion(startMs, 200, headerMetrics);
+        return false;
+    }
+    auto writeFn = [fd](const char* d, size_t l) { return socketWrite(fd, d, l); };
+    auto nowFn = []() { return static_cast<uint64_t>(nowMs()); };
+    auto yieldFn = []() { vTaskDelay(pdMS_TO_TICKS(5)); };
+    ChunkedWriter writer(httpScratch, sizeof(httpScratch), startMs, kHttpIdleTimeoutMs, kHttpTotalTimeoutMs);
+    bool ok = writer.write("[", 1, writeFn, nowFn, yieldFn);
     const auto count = std::min<size_t>(boots.count, std::size(boots.entries));
-    for (size_t i = 0; i < count && server.client().connected(); ++i) {
+    for (size_t i = 0; ok && i < count; ++i) {
         const auto number = boots.count - i;
         const auto& boot = boots.entries[(number - 1) % std::size(boots.entries)];
         char iso[26], time[28] = "null", uptime[16], line[168];
@@ -824,63 +1033,187 @@ void sendBoots(WebServer& server) {
         const auto length = std::snprintf(line, sizeof(line),
             "%s{\"count\":%u,\"reset_reason\":\"%s\",\"previous_uptime_s\":%s,\"time\":%s}",
             i ? "," : "", static_cast<unsigned>(number), resetName(boot.reason), uptime, time);
-        server.sendContent(line, length);
+        if (length > 0 && static_cast<size_t>(length) < sizeof(line)) {
+            ok = writer.write(line, static_cast<size_t>(length), writeFn, nowFn, yieldFn);
+        }
     }
-    server.sendContent("]", 1);
+    if (ok) {
+        ok = writer.write("]", 1, writeFn, nowFn, yieldFn);
+    }
+    if (ok) {
+        ok = writer.finish(writeFn, nowFn, yieldFn);
+    }
+    if (!ok) {
+        client.stop();
+    }
+    HttpStreamMetrics total = writer.metrics();
+    total.bytesSent += headerMetrics.bytesSent;
+    total.shortWrites += headerMetrics.shortWrites;
+    recordHttpCompletion(startMs, 200, total);
+    return ok;
 }
 
 void formatLittleFsFree(char (&value)[16]) {
     std::strcpy(value, "null");
     if (mounted) {
-        const auto total = LittleFS.totalBytes();
-        const auto used = LittleFS.usedBytes();
-        if (total && used <= total) {
+        size_t total = 0;
+        size_t used = 0;
+        if (esp_littlefs_info(kLittleFsLabel, &total, &used) == ESP_OK && total && used <= total) {
             std::snprintf(value, sizeof(value), "%zu", total - used);
         }
     }
 }
 
-void sendWorkouts(WebServer& server) {
+bool sendWorkouts(WebServer& server, bool keepAlive) {
     if (!mounted) {
-        server.send(503, "text/plain", "LittleFS unavailable");
-        return;
+        static constexpr char kMsg[] = "LittleFS unavailable";
+        return sendFixedHttpResponse(server, 503, "text/plain", kMsg, sizeof(kMsg) - 1, keepAlive);
     }
+    const uint64_t startMs = nowMs();
     auto remaining = readLimit(server, "limit", kWorkoutLimit);
-    server.setContentLength(CONTENT_LENGTH_UNKNOWN);
-    server.send(200, "application/json", "");
-    server.sendContent("[", 1);
+    auto client = server.client();
+    const int fd = client.fd();
+    HttpStreamMetrics headerMetrics{};
+    if (!sendChunkedHeader(fd, 200, "application/json", startMs, headerMetrics, keepAlive)) {
+        client.stop();
+        recordHttpCompletion(startMs, 200, headerMetrics);
+        return false;
+    }
+    auto writeFn = [fd](const char* d, size_t l) { return socketWrite(fd, d, l); };
+    auto nowFn = []() { return static_cast<uint64_t>(nowMs()); };
+    auto yieldFn = []() { vTaskDelay(pdMS_TO_TICKS(5)); };
+    ChunkedWriter writer(httpScratch, sizeof(httpScratch), startMs, kHttpIdleTimeoutMs, kHttpTotalTimeoutMs);
     bool comma = false;
-    sendWorkoutFile(server, kWorkouts.current, remaining, comma);
-    sendWorkoutFile(server, kWorkouts.previous, remaining, comma);
-    server.sendContent("]", 1);
+    bool ok = writer.write("[", 1, writeFn, nowFn, yieldFn);
+    if (ok && remaining) {
+        ok = sendWorkoutFile(kWorkouts.current, remaining, comma, writer, writeFn, nowFn, yieldFn);
+    }
+    if (ok && remaining) {
+        ok = sendWorkoutFile(kWorkouts.previous, remaining, comma, writer, writeFn, nowFn, yieldFn);
+    }
+    if (ok) {
+        ok = writer.write("]", 1, writeFn, nowFn, yieldFn);
+    }
+    if (ok) {
+        ok = writer.finish(writeFn, nowFn, yieldFn);
+    }
+    if (!ok) {
+        client.stop();
+    }
+    HttpStreamMetrics total = writer.metrics();
+    total.bytesSent += headerMetrics.bytesSent;
+    total.shortWrites += headerMetrics.shortWrites;
+    recordHttpCompletion(startMs, 200, total);
+    return ok;
 }
 
-void sendLog(WebServer& server) {
+bool sendLog(WebServer& server, bool keepAlive) {
+    const uint64_t startMs = nowMs();
     const auto head = eventHead();
     const auto pending = pendingFrom(head);
-    auto prev = openFile(kLogs.previous, "rb");
-    auto curr = openFile(kLogs.current, "rb");
-    const auto prevCount = countLogLines(prev.get());
-    const auto currCount = countLogLines(curr.get());
-    const size_t total = prevCount + currCount + head - pending;
-    const auto skip = total - readLimit(server, "lines", total);
-    server.setContentLength(CONTENT_LENGTH_UNKNOWN);
-    server.send(200, "text/plain", "");
-    if (skip < prevCount) {
-        sendLogTail(server, prev.get(), skip);
+    const size_t pendingCount = static_cast<size_t>(head - pending);
+    bool explicitLimit = false;
+    const size_t limit = readLimit(server, "lines", SIZE_MAX, &explicitLimit);
+
+    auto client = server.client();
+    const int fd = client.fd();
+    HttpStreamMetrics headerMetrics{};
+    if (!sendChunkedHeader(fd, 200, "text/plain", startMs, headerMetrics, keepAlive)) {
+        client.stop();
+        recordHttpCompletion(startMs, 200, headerMetrics);
+        return false;
     }
-    if (skip < prevCount + currCount) {
-        sendLogTail(server, curr.get(), skip > prevCount ? skip - prevCount : 0);
-    }
-    const auto skipPending = skip > prevCount + currCount ? skip - prevCount - currCount : 0;
-    for (auto index = pending + skipPending; index < head && server.client().connected(); ++index) {
-        LogEvent event;
-        if (copyEvent(index, event)) {
-            char line[kLogLineSize];
-            const auto length = formatEvent(event, line);
-            server.sendContent(line, length);
+    auto writeFn = [fd](const char* d, size_t l) { return socketWrite(fd, d, l); };
+    auto nowFn = []() { return static_cast<uint64_t>(nowMs()); };
+    auto yieldFn = []() { vTaskDelay(pdMS_TO_TICKS(5)); };
+    ChunkedWriter writer(httpScratch, sizeof(httpScratch), startMs, kHttpIdleTimeoutMs, kHttpTotalTimeoutMs);
+    bool ok = true;
+
+    if (!explicitLimit || limit > 0) {
+        size_t needPrev = 0;
+        size_t prevOffset = 0;
+        size_t currOffset = 0;
+        bool sendPrev = false;
+        bool sendCurr = false;
+        uint64_t pendingStart = pending;
+
+        if (!explicitLimit) {
+            sendPrev = mounted;
+            sendCurr = mounted;
+        } else if (limit <= pendingCount) {
+            pendingStart = head - limit;
+        } else if (mounted) {
+            const size_t needFiles = limit - pendingCount;
+            char scanBuf[kLogScanScratchSize];
+            const size_t currSize = fileSizeOf(kLogs.current);
+            if (currSize > 0) {
+                auto currFile = openFile(kLogs.current, "rb");
+                if (currFile) {
+                    const auto plan = findLogTailOffset(currSize, needFiles, scanBuf, sizeof(scanBuf),
+                        [&currFile](size_t off, char* dst, size_t len) {
+                            if (std::fseek(currFile.get(), static_cast<long>(off), SEEK_SET) != 0) {
+                                return size_t{0};
+                            }
+                            return std::fread(dst, 1, len, currFile.get());
+                        });
+                    currOffset = plan.offset;
+                    sendCurr = plan.linesFound > 0;
+                    needPrev = needFiles > plan.linesFound ? needFiles - plan.linesFound : 0;
+                } else {
+                    needPrev = needFiles;
+                }
+            } else {
+                needPrev = needFiles;
+            }
+            if (needPrev > 0) {
+                const size_t prevSize = fileSizeOf(kLogs.previous);
+                if (prevSize > 0) {
+                    auto prevFile = openFile(kLogs.previous, "rb");
+                    if (prevFile) {
+                        const auto plan = findLogTailOffset(prevSize, needPrev, scanBuf, sizeof(scanBuf),
+                            [&prevFile](size_t off, char* dst, size_t len) {
+                                if (std::fseek(prevFile.get(), static_cast<long>(off), SEEK_SET) != 0) {
+                                    return size_t{0};
+                                }
+                                return std::fread(dst, 1, len, prevFile.get());
+                            });
+                        prevOffset = plan.offset;
+                        sendPrev = plan.linesFound > 0;
+                    }
+                }
+            }
+        }
+
+        // Open and close one segment at a time.
+        if (ok && sendPrev) {
+            ok = streamLogFileFrom(kLogs.previous, prevOffset, writer, writeFn, nowFn, yieldFn);
+        }
+        if (ok && sendCurr) {
+            ok = streamLogFileFrom(kLogs.current, currOffset, writer, writeFn, nowFn, yieldFn);
+        }
+        for (auto index = pendingStart; ok && index < head; ++index) {
+            LogEvent event;
+            if (copyEvent(index, event)) {
+                char line[kLogLineSize];
+                const auto length = formatEvent(event, line);
+                if (length > 0 && length < sizeof(line)) {
+                    ok = writer.write(line, length, writeFn, nowFn, yieldFn);
+                }
+            }
         }
     }
+
+    if (ok) {
+        ok = writer.finish(writeFn, nowFn, yieldFn);
+    }
+    if (!ok) {
+        client.stop();
+    }
+    HttpStreamMetrics total = writer.metrics();
+    total.bytesSent += headerMetrics.bytesSent;
+    total.shortWrites += headerMetrics.shortWrites;
+    recordHttpCompletion(startMs, 200, total);
+    return ok;
 }
 
 }  // namespace treadpod

@@ -1,10 +1,15 @@
 #include <unity.h>
 
 #include <Bridge.h>
+#include <HttpStream.h>
 #include <Treadmill.h>
+#include <WifiHealth.h>
 #include <Workout.h>
 
+#include <algorithm>
 #include <array>
+#include <cstring>
+#include <string>
 
 using namespace treadpod;
 
@@ -929,6 +934,156 @@ void workout_link_metrics_follow_session_boundaries() {
     TEST_ASSERT_TRUE(finished->reason == WorkoutEnd::StatusTimeout);
 }
 
+static void chunked_writer_batches_and_handles_short_writes() {
+    char scratch[64];
+    ChunkedWriter writer(scratch, sizeof(scratch), 0, 2000, 8000);
+    std::string out;
+    uint64_t clock = 0;
+    auto writeFn = [&out](const char* data, size_t len) -> WriteResult {
+        const size_t take = std::min<size_t>(len, 7);
+        out.append(data, take);
+        return {WriteStatus::Ok, take};
+    };
+    auto nowFn = [&clock]() { return clock; };
+    auto yieldFn = [&clock]() { clock += 5; };
+
+    TEST_ASSERT_TRUE(writer.write("hello ", 6, writeFn, nowFn, yieldFn));
+    TEST_ASSERT_TRUE(writer.write("world\n", 6, writeFn, nowFn, yieldFn));
+    TEST_ASSERT_TRUE(writer.finish(writeFn, nowFn, yieldFn));
+    TEST_ASSERT_EQUAL_STRING("c\r\nhello world\n\r\n0\r\n\r\n", out.c_str());
+    TEST_ASSERT_EQUAL_UINT32(1, writer.metrics().chunksSent);
+    TEST_ASSERT_TRUE(writer.metrics().shortWrites > 0);
+    TEST_ASSERT_FALSE(writer.failed());
+    // Double finish is refused.
+    TEST_ASSERT_FALSE(writer.finish(writeFn, nowFn, yieldFn));
+}
+
+static void chunked_writer_splits_large_payload_and_aborts_on_failure_or_timeout() {
+    char scratch[ChunkedWriter::kHeaderReserve + ChunkedWriter::kFooterReserve + 20];
+    std::string decoded;
+    std::string raw;
+    uint64_t clock = 0;
+    auto nowFn = [&clock]() { return clock; };
+    auto yieldFn = [&clock]() { clock += 5; };
+
+    {
+        ChunkedWriter writer(scratch, sizeof(scratch), 0, 2000, 8000);
+        const std::string payload = "0123456789abcdefghijKLMNO";
+        auto writeFn = [&raw](const char* data, size_t len) -> WriteResult {
+            raw.append(data, len);
+            return {WriteStatus::Ok, len};
+        };
+        TEST_ASSERT_TRUE(writer.write(payload.data(), payload.size(), writeFn, nowFn, yieldFn));
+        TEST_ASSERT_TRUE(writer.finish(writeFn, nowFn, yieldFn));
+        TEST_ASSERT_EQUAL_STRING("14\r\n0123456789abcdefghij\r\n5\r\nKLMNO\r\n0\r\n\r\n", raw.c_str());
+        TEST_ASSERT_EQUAL_UINT32(2, writer.metrics().chunksSent);
+        (void)decoded;
+    }
+
+    {
+        ChunkedWriter writer(scratch, sizeof(scratch), 0, 100, 500);
+        int calls = 0;
+        auto wouldBlock = [&calls](const char*, size_t) -> WriteResult {
+            ++calls;
+            return {WriteStatus::WouldBlock, 0};
+        };
+        const std::string big(30, 'x');
+        TEST_ASSERT_FALSE(writer.write(big.data(), big.size(), wouldBlock, nowFn, yieldFn));
+        TEST_ASSERT_TRUE(writer.failed());
+        TEST_ASSERT_TRUE(writer.metrics().timedOut);
+        TEST_ASSERT_TRUE(calls > 1);
+        TEST_ASSERT_FALSE(writer.finish(wouldBlock, nowFn, yieldFn));
+    }
+
+    {
+        ChunkedWriter writer(scratch, sizeof(scratch), 0, 1000, 5000);
+        auto failWrite = [](const char*, size_t) -> WriteResult {
+            return {WriteStatus::Failed, 0};
+        };
+        const std::string big(30, 'y');
+        TEST_ASSERT_FALSE(writer.write(big.data(), big.size(), failWrite, nowFn, yieldFn));
+        TEST_ASSERT_TRUE(writer.failed());
+        TEST_ASSERT_FALSE(writer.metrics().timedOut);
+    }
+}
+
+static void reverse_log_tail_handles_block_boundaries_and_partial_lines() {
+    const std::string data = "line1\nline22\nline333\npartial";
+    for (size_t blockSize = 1; blockSize <= data.size() + 2; ++blockSize) {
+        std::string scratch(blockSize, '\0');
+        auto readFn = [&data](size_t off, char* dst, size_t len) -> size_t {
+            if (off >= data.size()) return 0;
+            const size_t n = std::min(len, data.size() - off);
+            std::memcpy(dst, data.data() + off, n);
+            return n;
+        };
+
+        const auto p0 = findLogTailOffset(data.size(), 0, scratch.data(), scratch.size(), readFn);
+        TEST_ASSERT_EQUAL_UINT32(data.size(), p0.offset);
+        TEST_ASSERT_EQUAL_UINT32(0, p0.linesFound);
+
+        const auto p1 = findLogTailOffset(data.size(), 1, scratch.data(), scratch.size(), readFn);
+        TEST_ASSERT_EQUAL_UINT32(1, p1.linesFound);
+        TEST_ASSERT_EQUAL_STRING("line333\npartial", data.c_str() + p1.offset);
+
+        const auto p2 = findLogTailOffset(data.size(), 2, scratch.data(), scratch.size(), readFn);
+        TEST_ASSERT_EQUAL_UINT32(2, p2.linesFound);
+        TEST_ASSERT_EQUAL_STRING("line22\nline333\npartial", data.c_str() + p2.offset);
+
+        const auto p5 = findLogTailOffset(data.size(), 5, scratch.data(), scratch.size(), readFn);
+        TEST_ASSERT_EQUAL_UINT32(3, p5.linesFound);
+        TEST_ASSERT_EQUAL_UINT32(0, p5.offset);
+    }
+
+    char scratch[8];
+    const auto empty = findLogTailOffset(0, 10, scratch, sizeof(scratch), [](size_t, char*, size_t) { return size_t{0}; });
+    TEST_ASSERT_EQUAL_UINT32(0, empty.offset);
+    TEST_ASSERT_EQUAL_UINT32(0, empty.linesFound);
+}
+
+static void checkpoint_json_check_and_limit_parser() {
+    TEST_ASSERT_TRUE(looksLikeJsonObjectLine("{\"kind\":\"run\"}\n", 15));
+    TEST_ASSERT_TRUE(looksLikeJsonObjectLine("  {\"a\":1}\r\n", 11));
+    TEST_ASSERT_FALSE(looksLikeJsonObjectLine("{\"kind\":\"run\"}", 14));
+    TEST_ASSERT_FALSE(looksLikeJsonObjectLine("garbage\n", 8));
+    TEST_ASSERT_FALSE(looksLikeJsonObjectLine("\n", 1));
+
+    TEST_ASSERT_EQUAL_UINT32(50, parseByteLimit("", 50));
+    TEST_ASSERT_EQUAL_UINT32(50, parseByteLimit("abc", 50));
+    TEST_ASSERT_EQUAL_UINT32(0, parseByteLimit("0", 50));
+    TEST_ASSERT_EQUAL_UINT32(40, parseByteLimit("40", 50));
+    TEST_ASSERT_EQUAL_UINT32(50, parseByteLimit("999999999999", 50));
+    TEST_ASSERT_EQUAL_UINT32(0, parseByteLimit("9", 0));
+}
+
+static void wifi_reconnect_backoff_doubles_and_resets() {
+    WifiReconnectBackoff backoff;
+    TEST_ASSERT_FALSE(backoff.shouldReconnect(0));
+    backoff.onDown(1000);
+    TEST_ASSERT_FALSE(backoff.shouldReconnect(10999));
+    TEST_ASSERT_TRUE(backoff.shouldReconnect(11000));
+    TEST_ASSERT_FALSE(backoff.shouldReconnect(30999));
+    TEST_ASSERT_TRUE(backoff.shouldReconnect(31000));
+    TEST_ASSERT_FALSE(backoff.shouldReconnect(70999));
+    TEST_ASSERT_TRUE(backoff.shouldReconnect(71000));
+    TEST_ASSERT_EQUAL_UINT64(60000, backoff.currentDelayMs());
+    backoff.onUp();
+    TEST_ASSERT_FALSE(backoff.isDown());
+    TEST_ASSERT_FALSE(backoff.shouldReconnect(200000));
+    backoff.onDown(200000);
+    TEST_ASSERT_EQUAL_UINT64(10000, backoff.currentDelayMs());
+}
+
+static void connection_header_close_token_matching() {
+    TEST_ASSERT_FALSE(connectionHeaderRequestsClose(nullptr));
+    TEST_ASSERT_FALSE(connectionHeaderRequestsClose(""));
+    TEST_ASSERT_FALSE(connectionHeaderRequestsClose("keep-alive"));
+    TEST_ASSERT_FALSE(connectionHeaderRequestsClose("x-close, closed"));
+    TEST_ASSERT_TRUE(connectionHeaderRequestsClose("close"));
+    TEST_ASSERT_TRUE(connectionHeaderRequestsClose("Close"));
+    TEST_ASSERT_TRUE(connectionHeaderRequestsClose("keep-alive, CLOSE"));
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(parses_valid_r2_status);
@@ -978,5 +1133,11 @@ int main() {
     RUN_TEST(workout_starts_only_on_running_and_finishes_once);
     RUN_TEST(workout_keeps_last_raw_counters_after_reset);
     RUN_TEST(workout_link_metrics_follow_session_boundaries);
+    RUN_TEST(chunked_writer_batches_and_handles_short_writes);
+    RUN_TEST(chunked_writer_splits_large_payload_and_aborts_on_failure_or_timeout);
+    RUN_TEST(reverse_log_tail_handles_block_boundaries_and_partial_lines);
+    RUN_TEST(checkpoint_json_check_and_limit_parser);
+    RUN_TEST(wifi_reconnect_backoff_doubles_and_resets);
+    RUN_TEST(connection_header_close_token_matching);
     return UNITY_END();
 }

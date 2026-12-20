@@ -4,10 +4,13 @@
 #include <NimBLEDevice.h>
 #include <WebServer.h>
 #include <WiFi.h>
+#include <esp_heap_caps.h>
 #include <esp_sntp.h>
 #include <esp_system.h>
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
+#include <lwip/priv/tcp_priv.h>
+#include <lwip/tcpip.h>
 
 #ifdef USING_NIMBLE_ARDUINO_HEADERS
 #include <nimble/porting/nimble/include/nimble/nimble_port.h>
@@ -16,9 +19,12 @@
 #endif
 
 #include <Bridge.h>
+#include <WifiHealth.h>
 #include "Telemetry.h"
 #include "ota_secret.h"
 #include "wifi_secrets.h"
+
+#include <lwip/sockets.h>
 
 #include <algorithm>
 #include <array>
@@ -53,6 +59,67 @@ std::atomic<uint32_t> httpRequests{0};
 std::atomic<bool> endWorkoutRequested{false};
 std::atomic<uint32_t> lastHttpMs{0};
 std::atomic<int> wifiRssi{0};
+std::atomic<uint32_t> wifiDisconnects{0};
+std::atomic<uint8_t> wifiLastDisconnectReason{0};
+std::atomic<uint32_t> wifiGotIpCount{0};
+std::atomic<uint32_t> wifiLostIpCount{0};
+std::atomic<uint32_t> wifiLastIpMs{0};
+std::atomic<uint32_t> wifiReconnectAttempts{0};
+std::atomic<uint32_t> mdnsRestarts{0};
+std::atomic<uint32_t> httpListenerRestarts{0};
+std::atomic<uint32_t> httpKeepAliveReuses{0};
+std::atomic<uint32_t> httpKeepAliveEvictions{0};
+std::atomic<uint32_t> wifiHeartbeatMs{0};
+std::atomic<uint32_t> wifiMaxGapMs{0};
+std::atomic<uint32_t> wifiStackHwmBytes{0};
+std::atomic<uint32_t> loopStackHwmBytes{0};
+std::atomic<uint32_t> gattStackHwmBytes{0};
+std::atomic<uint32_t> idleHeapSampleMs{0};
+std::atomic<uint32_t> idleHeapFree{0};
+std::atomic<uint32_t> idleHeapInternalLargest{0};
+std::atomic<uint32_t> idleHeapMinFree{UINT32_MAX};
+std::atomic<uint32_t> lastScanResults{0};
+std::atomic<uint32_t> maxScanResults{0};
+std::atomic<bool> tcpSamplePending{false};
+std::atomic<int> tcpActiveCount{-1};
+std::atomic<int> tcpTimeWaitCount{-1};
+std::atomic<uint32_t> tcpSampleMs{0};
+
+void countTcpPcbsCallback(void*) {
+    int active = 0;
+    for (struct tcp_pcb* pcb = tcp_active_pcbs; pcb != nullptr; pcb = pcb->next) {
+        ++active;
+    }
+    int tw = 0;
+    for (struct tcp_pcb* pcb = tcp_tw_pcbs; pcb != nullptr; pcb = pcb->next) {
+        ++tw;
+    }
+    tcpActiveCount.store(active, std::memory_order_relaxed);
+    tcpTimeWaitCount.store(tw, std::memory_order_relaxed);
+    tcpSampleMs.store(static_cast<uint32_t>(nowMs()), std::memory_order_relaxed);
+    tcpSamplePending.store(false, std::memory_order_release);
+}
+
+void sampleTcpPcbs(uint32_t waitMs) {
+    if (!tcpSamplePending.exchange(true, std::memory_order_acq_rel)) {
+        if (tcpip_try_callback(countTcpPcbsCallback, nullptr) != ERR_OK) {
+            tcpSamplePending.store(false, std::memory_order_release);
+            return;
+        }
+    }
+    if (waitMs == 0) {
+        return;
+    }
+    const auto start = nowMs();
+    while (tcpSamplePending.load(std::memory_order_acquire) && (nowMs() - start) < waitMs) {
+        vTaskDelay(pdMS_TO_TICKS(2));
+    }
+}
+
+void updateStackHwm(std::atomic<uint32_t>& target) {
+    const auto bytes = static_cast<uint32_t>(uxTaskGetStackHighWaterMark(nullptr) * sizeof(StackType_t));
+    target.store(bytes, std::memory_order_relaxed);
+}
 
 // A single producer per counter. Use 100 ms buckets for the rolling 10 s totals.
 class RecentEvents {
@@ -379,7 +446,13 @@ public:
                 if (!scanPending_) {
                     // NimBLE has merged the advertisements and active-scan responses.
                     const NimBLEUUID fe00(uint16_t{0xfe00});
-                    for (const auto* device : scanner_->getResults()) {
+                    const auto results = scanner_->getResults();
+                    const auto count = static_cast<uint32_t>(results.getCount());
+                    lastScanResults.store(count, std::memory_order_relaxed);
+                    uint32_t prevMax = maxScanResults.load(std::memory_order_relaxed);
+                    while (count > prevMax && !maxScanResults.compare_exchange_weak(prevMax, count, std::memory_order_relaxed)) {
+                    }
+                    for (const auto* device : results) {
                         const auto address = device->getAddress();
                         TreadmillCandidate candidate{{{}, address.getType()}, device->getName(), device->getRSSI()};
                         const auto* bytes = address.getVal();
@@ -535,14 +608,17 @@ private:
             httpAge = static_cast<uint32_t>(nowMs() - lastRequest);
         }
         logPromptly("R2 %s gap_reason=%d tx/ok/rx10=%u/%u/%u loop_ms=%llu adv=%d wifi=%d status_ms=%lld r2=%d "
-                    "watch=%d belt=%d kmh=%.1f http_ms=%lld http10=%u heap=%u min=%u",
+                    "watch=%d belt=%d kmh=%.1f http_ms=%lld http10=%u heap=%u min=%u lg=%u tw=%d act=%d",
                     timeout ? "status_timeout" : "r2_drop", gapReason, recentPolls_.count(now),
                     recentWritesOk_.count(now), recentStatus_.count(now),
                     static_cast<unsigned long long>(std::exchange(maxLoopGap, 0)), advertising != nullptr, wifiRssi.load(),
                     static_cast<long long>(statusAge), rssi_.value_or(0),
                     subscribed, before.beltState ? static_cast<int>(*before.beltState) : -1, before.speedKmh,
                     static_cast<long long>(httpAge), recentHttp.count(nowMs()),
-                    static_cast<unsigned>(esp_get_free_heap_size()), static_cast<unsigned>(esp_get_minimum_free_heap_size()));
+                    static_cast<unsigned>(esp_get_free_heap_size()), static_cast<unsigned>(esp_get_minimum_free_heap_size()),
+                    static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                    tcpTimeWaitCount.load(std::memory_order_relaxed),
+                    tcpActiveCount.load(std::memory_order_relaxed));
     }
 
     void applyQueuedPackets(Bridge& bridge) {
@@ -643,6 +719,7 @@ private:
         for (;;) {
             ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
             const auto result = link.discover();
+            updateStackHwm(gattStackHwmBytes);
             xQueueSend(link.discoveryResults_, &result, 0);
         }
     }
@@ -931,7 +1008,159 @@ const char* r2Label(R2State state) {
     return "?";
 }
 
-void sendStatus(WebServer& server) {
+class TreadPodServer : public WebServer {
+public:
+    static constexpr uint32_t kKeepAliveIdleMs = 15000;
+    using WebServer::WebServer;
+
+    bool allowKeepAlive() const {
+        if (_currentMethod != HTTP_GET || _currentVersion < 1) {
+            return false;
+        }
+        return !connectionHeaderRequestsClose(header("Connection").c_str());
+    }
+
+    void setKeepAliveResponse(bool keepAlive) {
+        keepAliveResponse_ = keepAlive;
+    }
+
+    void markResponseFailed() {
+        responseFailed_ = true;
+    }
+
+    bool isListening() {
+        return static_cast<bool>(_server);
+    }
+
+    bool hasActiveClient() const {
+        return _currentStatus != HC_NONE;
+    }
+
+    void dropIdleClient() {
+        if (_currentStatus == HC_WAIT_READ) {
+            _currentClient.stop();
+            _currentClient = NetworkClient();
+            _currentStatus = HC_NONE;
+            _currentUpload.reset();
+            _currentRaw.reset();
+            keepAliveActive_ = false;
+        }
+    }
+
+    void restartListener() {
+        dropIdleClient();
+        _server.end();
+        _server.begin();
+    }
+
+    void handleClientLoop() {
+        for (int pass = 0; pass < 2; ++pass) {
+            if (_currentStatus == HC_NONE) {
+                _currentClient = _server.accept();
+                if (!_currentClient) {
+                    return;
+                }
+                _currentStatus = HC_WAIT_READ;
+                _statusChange = millis();
+                keepAliveActive_ = false;
+            }
+
+            bool keepCurrentClient = false;
+            bool retryAccept = false;
+
+            if (_currentClient.connected()) {
+                switch (_currentStatus) {
+                    case HC_NONE:
+                        break;
+                    case HC_WAIT_READ:
+                        if (_currentClient.available()) {
+                            keepAliveResponse_ = false;
+                            responseFailed_ = false;
+                            _currentClient.setTimeout(HTTP_MAX_SEND_WAIT);
+                            if (_parseRequest(_currentClient)) {
+                                _contentLength = CONTENT_LENGTH_NOT_SET;
+                                _responseCode = 0;
+                                _clearResponseHeaders();
+                                if (_chain) {
+                                    _chain->runChain(*this, [this]() { return _handleRequest(); });
+                                } else {
+                                    _handleRequest();
+                                }
+                                if (keepAliveResponse_ && !responseFailed_ && peerAlive()) {
+                                    if (keepAliveActive_) {
+                                        httpKeepAliveReuses.fetch_add(1, std::memory_order_relaxed);
+                                    }
+                                    _currentStatus = HC_WAIT_READ;
+                                    _statusChange = millis();
+                                    _chunked = false;
+                                    keepAliveActive_ = true;
+                                    keepCurrentClient = true;
+                                }
+                            }
+                        } else if (!peerAlive()) {
+                            keepCurrentClient = false;
+                        } else if (keepAliveActive_ && _server.hasClient()) {
+                            // Never let an idle keep-alive socket starve a new request (e.g. OTA or curl).
+                            httpKeepAliveEvictions.fetch_add(1, std::memory_order_relaxed);
+                            keepCurrentClient = false;
+                            retryAccept = true;
+                        } else {
+                            const uint32_t idleLimit = keepAliveActive_ ? kKeepAliveIdleMs : HTTP_MAX_DATA_WAIT;
+                            if (millis() - _statusChange <= idleLimit) {
+                                keepCurrentClient = true;
+                            }
+                        }
+                        break;
+                    case HC_WAIT_CLOSE:
+                        if (millis() - _statusChange <= HTTP_MAX_CLOSE_WAIT) {
+                            keepCurrentClient = true;
+                        }
+                        break;
+                }
+            }
+
+            if (!keepCurrentClient) {
+                _currentClient.stop();
+                _currentClient = NetworkClient();
+                _currentStatus = HC_NONE;
+                _currentUpload.reset();
+                _currentRaw.reset();
+                keepAliveActive_ = false;
+            } else {
+                _currentUpload.reset();
+                _currentRaw.reset();
+                break;
+            }
+
+            if (!retryAccept) {
+                break;
+            }
+        }
+    }
+
+private:
+    bool peerAlive() {
+        const int fd = _currentClient.fd();
+        if (fd < 0) {
+            return false;
+        }
+        char peek = 0;
+        const ssize_t n = ::lwip_recv(fd, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (n == 0) {
+            return false;
+        }
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+            return false;
+        }
+        return true;
+    }
+
+    bool keepAliveActive_ = false;
+    bool keepAliveResponse_ = false;
+    bool responseFailed_ = false;
+};
+
+void sendStatus(TreadPodServer& server) {
     StatusReport report{};
     xQueuePeek(statusReports, &report, 0);
 
@@ -965,14 +1194,17 @@ void sendStatus(WebServer& server) {
                       workoutKindName(current.kind), current.runningMs / 1000.0, current.distanceM, current.steps,
                       report.sessionSuspended ? "true" : "false", resumeLeft);
     }
+    const auto alloc = allocDiag();
     char json[1024];
-    std::snprintf(json, sizeof(json),
+    const int n = std::snprintf(json, sizeof(json),
                   "{\"uptime_ms\":%llu,\"time\":%s,\"wifi_rssi\":%ld,"
                   "\"watch\":{\"subscribed\":%s,\"subscribed_handles\":%u},"
                   "\"r2_state\":\"%s\",\"belt_state\":%s,\"kmh\":%.1f,\"spm\":%d,\"spm_measured\":%d,\"steps\":%d,"
                   "\"watch_connects\":%u,\"watch_disconnects\":%u,\"r2_connects\":%u,"
                   "\"r2_drops\":%u,\"r2_status_timeouts\":%u,"
-                  "\"r2_search_failures\":%u,\"r2_rssi\":%s,\"heap_free\":%u,\"heap_min\":%u,\"boot\":%s,"
+                  "\"r2_search_failures\":%u,\"r2_rssi\":%s,\"heap_free\":%u,\"heap_min\":%u,"
+                  "\"heap_largest\":%u,\"heap_internal_free\":%u,\"heap_internal_largest\":%u,"
+                  "\"alloc_fails\":%u,\"boot\":%s,"
                   "\"firmware_build_time\":\"%s\",\"littlefs_free_bytes\":%s,"
                   "\"ksfit_release\":%s,\"session\":%s}",
                   static_cast<unsigned long long>(nowMs()), localTime, static_cast<long>(WiFi.RSSI()),
@@ -981,9 +1213,122 @@ void sendStatus(WebServer& server) {
                   report.bridge.steps, report.watchConnects, report.watchDisconnects, report.r2Connects,
                   report.r2Drops, report.r2StatusTimeouts, report.r2SearchFailures, r2Rssi,
                   static_cast<unsigned>(esp_get_free_heap_size()), static_cast<unsigned>(esp_get_minimum_free_heap_size()),
+                  static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT)),
+                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                  static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                  static_cast<unsigned>(alloc.failCount),
                   boot, kFirmwareBuildTime, littleFsFree,
                   ksFitReleaseEnabled() ? "true" : "false", session);
-    server.send(200, "application/json", json);
+    const bool keepAlive = server.allowKeepAlive();
+    server.setKeepAliveResponse(keepAlive);
+    if (n > 0 && static_cast<size_t>(n) < sizeof(json)) {
+        if (!sendFixedHttpResponse(server, 200, "application/json", json, static_cast<size_t>(n), keepAlive)) {
+            server.markResponseFailed();
+        }
+    } else {
+        static constexpr char kErr[] = "Status buffer overflow";
+        if (!sendFixedHttpResponse(server, 500, "text/plain", kErr, sizeof(kErr) - 1, keepAlive)) {
+            server.markResponseFailed();
+        }
+    }
+}
+
+void sendDiagnostics(TreadPodServer& server) {
+    sampleTcpPcbs(50);
+    const auto now = nowMs();
+    const auto alloc = allocDiag();
+    const auto ring = logRingDiag();
+    const auto http = httpDiag();
+    const auto hb = wifiHeartbeatMs.load(std::memory_order_relaxed);
+    const auto tcpAt = tcpSampleMs.load(std::memory_order_relaxed);
+    const auto ipAt = wifiLastIpMs.load(std::memory_order_relaxed);
+    const auto idleAt = idleHeapSampleMs.load(std::memory_order_relaxed);
+    const auto idleMin = idleHeapMinFree.load(std::memory_order_relaxed);
+    const auto lastParse = lastHttpMs.load(std::memory_order_relaxed);
+    char json[1536];
+    const int n = std::snprintf(json, sizeof(json),
+        "{\"uptime_ms\":%llu,"
+        "\"heap\":{\"free\":%u,\"min\":%u,\"largest\":%u,"
+        "\"internal_free\":%u,\"internal_min\":%u,\"internal_largest\":%u,"
+        "\"dma_free\":%u,\"dma_largest\":%u,"
+        "\"alloc_fails\":%u,\"alloc_fail_last_size\":%u,\"alloc_fail_last_caps\":%u,"
+        "\"idle_sample_age_ms\":%u,\"idle_free\":%u,\"idle_internal_largest\":%u,\"idle_min_free\":%u},"
+        "\"stacks\":{\"wifi_hwm_b\":%u,\"loop_hwm_b\":%u,\"gatt_hwm_b\":%u},"
+        "\"wifi\":{\"up\":%s,\"rssi\":%d,\"disconnects\":%u,\"last_reason\":%u,"
+        "\"got_ip\":%u,\"lost_ip\":%u,\"last_ip_age_ms\":%u,"
+        "\"reconnects\":%u,\"mdns_restarts\":%u,\"listener_restarts\":%u},"
+        "\"task\":{\"heartbeat_age_ms\":%u,\"max_gap_ms\":%u},"
+        "\"http\":{\"requests\":%u,\"last_parse_age_ms\":%u,\"last_done_age_ms\":%u,"
+        "\"write_failures\":%u,\"write_timeouts\":%u,\"short_writes\":%u,"
+        "\"keep_alive_reuses\":%u,\"keep_alive_evictions\":%u,"
+        "\"stream_bytes\":%llu,\"last_response_ms\":%u,\"max_response_ms\":%u,\"last_status\":%d},"
+        "\"tcp\":{\"active\":%d,\"time_wait\":%d,\"sample_age_ms\":%u},"
+        "\"log_ring\":{\"total\":%llu,\"pending\":%llu,\"overwritten\":%llu,\"pending_hwm\":%u},"
+        "\"ble_scan\":{\"last_results\":%u,\"max_results\":%u}}",
+        static_cast<unsigned long long>(now),
+        static_cast<unsigned>(esp_get_free_heap_size()),
+        static_cast<unsigned>(esp_get_minimum_free_heap_size()),
+        static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT)),
+        static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+        static_cast<unsigned>(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+        static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+        static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA)),
+        static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA)),
+        static_cast<unsigned>(alloc.failCount),
+        static_cast<unsigned>(alloc.lastFailSize),
+        static_cast<unsigned>(alloc.lastFailCaps),
+        static_cast<unsigned>(idleAt ? static_cast<uint32_t>(now) - idleAt : 0),
+        static_cast<unsigned>(idleHeapFree.load(std::memory_order_relaxed)),
+        static_cast<unsigned>(idleHeapInternalLargest.load(std::memory_order_relaxed)),
+        static_cast<unsigned>(idleMin == UINT32_MAX ? 0 : idleMin),
+        static_cast<unsigned>(wifiStackHwmBytes.load(std::memory_order_relaxed)),
+        static_cast<unsigned>(loopStackHwmBytes.load(std::memory_order_relaxed)),
+        static_cast<unsigned>(gattStackHwmBytes.load(std::memory_order_relaxed)),
+        wifiUp.load() ? "true" : "false",
+        wifiRssi.load(),
+        static_cast<unsigned>(wifiDisconnects.load(std::memory_order_relaxed)),
+        static_cast<unsigned>(wifiLastDisconnectReason.load(std::memory_order_relaxed)),
+        static_cast<unsigned>(wifiGotIpCount.load(std::memory_order_relaxed)),
+        static_cast<unsigned>(wifiLostIpCount.load(std::memory_order_relaxed)),
+        static_cast<unsigned>(ipAt ? static_cast<uint32_t>(now) - ipAt : 0),
+        static_cast<unsigned>(wifiReconnectAttempts.load(std::memory_order_relaxed)),
+        static_cast<unsigned>(mdnsRestarts.load(std::memory_order_relaxed)),
+        static_cast<unsigned>(httpListenerRestarts.load(std::memory_order_relaxed)),
+        static_cast<unsigned>(hb ? static_cast<uint32_t>(now) - hb : 0),
+        static_cast<unsigned>(wifiMaxGapMs.load(std::memory_order_relaxed)),
+        static_cast<unsigned>(httpRequests.load()),
+        static_cast<unsigned>(lastParse ? static_cast<uint32_t>(now) - lastParse : 0),
+        static_cast<unsigned>(http.lastDoneMs ? static_cast<uint32_t>(now) - http.lastDoneMs : 0),
+        static_cast<unsigned>(http.writeFailures),
+        static_cast<unsigned>(http.writeTimeouts),
+        static_cast<unsigned>(http.shortWrites),
+        static_cast<unsigned>(httpKeepAliveReuses.load(std::memory_order_relaxed)),
+        static_cast<unsigned>(httpKeepAliveEvictions.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(http.streamBytes),
+        static_cast<unsigned>(http.lastResponseMs),
+        static_cast<unsigned>(http.maxResponseMs),
+        http.lastStatusCode,
+        tcpActiveCount.load(std::memory_order_relaxed),
+        tcpTimeWaitCount.load(std::memory_order_relaxed),
+        static_cast<unsigned>(tcpAt ? static_cast<uint32_t>(now) - tcpAt : 0),
+        static_cast<unsigned long long>(ring.total),
+        static_cast<unsigned long long>(ring.pending),
+        static_cast<unsigned long long>(ring.overwritten),
+        static_cast<unsigned>(ring.pendingHwm),
+        static_cast<unsigned>(lastScanResults.load(std::memory_order_relaxed)),
+        static_cast<unsigned>(maxScanResults.load(std::memory_order_relaxed)));
+    const bool keepAlive = server.allowKeepAlive();
+    server.setKeepAliveResponse(keepAlive);
+    if (n > 0 && static_cast<size_t>(n) < sizeof(json)) {
+        if (!sendFixedHttpResponse(server, 200, "application/json", json, static_cast<size_t>(n), keepAlive)) {
+            server.markResponseFailed();
+        }
+    } else {
+        static constexpr char kErr[] = "Diagnostics buffer overflow";
+        if (!sendFixedHttpResponse(server, 500, "text/plain", kErr, sizeof(kErr) - 1, keepAlive)) {
+            server.markResponseFailed();
+        }
+    }
 }
 
 void requestWorkoutEnd(WebServer& server) {
@@ -1002,12 +1347,16 @@ void onWifiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
     if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
         lastIp = IPAddress(info.got_ip.ip_info.ip.addr);
         wifiUp = true;
+        wifiGotIpCount.fetch_add(1, std::memory_order_relaxed);
+        wifiLastIpMs.store(static_cast<uint32_t>(nowMs()), std::memory_order_relaxed);
         Serial.printf("Wi-Fi connected, IP %s\n", lastIp.toString().c_str());
         logEvent("Wi-Fi up, reason=0, IP %s", lastIp.toString().c_str());
     } else if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
         // Reason codes: 201 no AP found (wrong SSID or 5 GHz), 15/204 handshake failed (wrong password).
         static uint8_t lastReason = 0;
         const uint8_t reason = info.wifi_sta_disconnected.reason;
+        wifiDisconnects.fetch_add(1, std::memory_order_relaxed);
+        wifiLastDisconnectReason.store(reason, std::memory_order_relaxed);
         const bool wasUp = wifiUp.exchange(false);
         if (wasUp || reason != lastReason) {
             wifiRssi = 0;
@@ -1017,6 +1366,7 @@ void onWifiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
         lastReason = reason;
     } else if (event == ARDUINO_EVENT_WIFI_STA_LOST_IP && wifiUp.exchange(false)) {
         wifiRssi = 0;
+        wifiLostIpCount.fetch_add(1, std::memory_order_relaxed);
         Serial.printf("Wi-Fi lost IP %s\n", lastIp.toString().c_str());
         logPromptly("Wi-Fi lost IP %s", lastIp.toString().c_str());
     }
@@ -1114,7 +1464,9 @@ void wifiTask(void*) {
         Serial.println("mDNS failed to start");
     }
 
-    WebServer server(80);
+    TreadPodServer server(80);
+    static const char* kCollectedHeaders[] = {"Connection"};
+    server.collectHeaders(kCollectedHeaders, 1);
     server.addMiddleware([](WebServer&, Middleware::Callback next) {
         const auto now = nowMs();
         recentHttp.add(now);
@@ -1123,11 +1475,36 @@ void wifiTask(void*) {
         return next();
     });
     server.on("/status", HTTP_GET, [&server] { sendStatus(server); });
-    server.on("/boots", HTTP_GET, [&server] { sendBoots(server); });
+    server.on("/diagnostics", HTTP_GET, [&server] { sendDiagnostics(server); });
+    server.on("/boots", HTTP_GET, [&server] {
+        const bool keepAlive = server.allowKeepAlive();
+        server.setKeepAliveResponse(keepAlive);
+        if (!sendBoots(server, keepAlive)) {
+            server.markResponseFailed();
+        }
+    });
     server.on("/settings", HTTP_POST, [&server] { changeSettings(server); });
-    server.on("/workouts", HTTP_GET, [&server] { sendWorkouts(server); });
-    server.on("/log", HTTP_GET, [&server] { sendLog(server); });
-    server.on("/treadmill", HTTP_GET, [&server] { sendTreadmill(server); });
+    server.on("/workouts", HTTP_GET, [&server] {
+        const bool keepAlive = server.allowKeepAlive();
+        server.setKeepAliveResponse(keepAlive);
+        if (!sendWorkouts(server, keepAlive)) {
+            server.markResponseFailed();
+        }
+    });
+    server.on("/log", HTTP_GET, [&server] {
+        const bool keepAlive = server.allowKeepAlive();
+        server.setKeepAliveResponse(keepAlive);
+        if (!sendLog(server, keepAlive)) {
+            server.markResponseFailed();
+        }
+    });
+    server.on("/treadmill", HTTP_GET, [&server] {
+        const bool keepAlive = server.allowKeepAlive();
+        server.setKeepAliveResponse(keepAlive);
+        if (!sendTreadmill(server, keepAlive)) {
+            server.markResponseFailed();
+        }
+    });
     server.on("/treadmill/forget", HTTP_POST, [&server] { forgetTreadmill(server); });
     server.on("/workout/end", HTTP_POST, [&server] { requestWorkoutEnd(server); });
     // Wi-Fi firmware update: POST firmware.bin as the raw body (application/octet-stream) to /update,
@@ -1136,15 +1513,69 @@ void wifiTask(void*) {
     server.on("/update", HTTP_POST, [&server] { finishFirmwareUpdate(server); }, [&server] { receiveFirmware(server); });
     server.begin();
     TimeMs nextWifiRssi = 0;
+    TimeMs nextIdleSample = 0;
+    TimeMs nextListenerCheck = 0;
+    WifiReconnectBackoff wifiBackoff;
+    uint32_t seenGotIp = wifiGotIpCount.load(std::memory_order_relaxed);
+    uint32_t prevWifiLoop = static_cast<uint32_t>(nowMs());
     for (;;) {
+        const auto loopNow = nowMs();
+        const uint32_t gap = static_cast<uint32_t>(loopNow) - prevWifiLoop;
+        prevWifiLoop = static_cast<uint32_t>(loopNow);
+        wifiHeartbeatMs.store(prevWifiLoop, std::memory_order_relaxed);
+        uint32_t prevMaxGap = wifiMaxGapMs.load(std::memory_order_relaxed);
+        while (gap > prevMaxGap && !wifiMaxGapMs.compare_exchange_weak(prevMaxGap, gap, std::memory_order_relaxed)) {
+        }
         serviceBoardStorage();
+        if (loopNow >= nextIdleSample) {
+            nextIdleSample = loopNow + 10000;
+            const auto freeNow = static_cast<uint32_t>(esp_get_free_heap_size());
+            idleHeapFree.store(freeNow, std::memory_order_relaxed);
+            idleHeapInternalLargest.store(
+                static_cast<uint32_t>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                std::memory_order_relaxed);
+            uint32_t prevMin = idleHeapMinFree.load(std::memory_order_relaxed);
+            while (freeNow < prevMin && !idleHeapMinFree.compare_exchange_weak(prevMin, freeNow, std::memory_order_relaxed)) {
+            }
+            idleHeapSampleMs.store(static_cast<uint32_t>(loopNow), std::memory_order_relaxed);
+            updateStackHwm(wifiStackHwmBytes);
+            sampleTcpPcbs(0);
+        }
         if (wifiUp.load()) {
+            wifiBackoff.onUp();
+            const uint32_t gotIp = wifiGotIpCount.load(std::memory_order_relaxed);
+            if (gotIp != seenGotIp) {
+                seenGotIp = gotIp;
+                MDNS.end();
+                if (MDNS.begin(kHostname)) {
+                    MDNS.addService("http", "tcp", 80);
+                }
+                mdnsRestarts.fetch_add(1, std::memory_order_relaxed);
+                if (!server.isListening()) {
+                    server.restartListener();
+                    httpListenerRestarts.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            if (loopNow >= nextListenerCheck) {
+                nextListenerCheck = loopNow + 5000;
+                if (!server.isListening() && !server.hasActiveClient()) {
+                    server.restartListener();
+                    httpListenerRestarts.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
             const auto now = nowMs();
             if (now >= nextWifiRssi) {
                 wifiRssi = WiFi.RSSI();
                 nextWifiRssi = now + kTickIntervalMs;
             }
-            server.handleClient();
+            server.handleClientLoop();
+        } else {
+            server.dropIdleClient();
+            wifiBackoff.onDown(loopNow);
+            if (wifiBackoff.shouldReconnect(loopNow)) {
+                wifiReconnectAttempts.fetch_add(1, std::memory_order_relaxed);
+                WiFi.reconnect();
+            }
         }
         vTaskDelay(pdMS_TO_TICKS(20));
     }
@@ -1152,6 +1583,7 @@ void wifiTask(void*) {
 }  // namespace
 
 void setup() {
+    registerAllocFailedHook();
     Serial.begin(115200);
     // Local time for log lines kept across a reset; NTP sets the same zone later.
     setenv("TZ", kKyivTimezone, 1);
@@ -1190,6 +1622,11 @@ void loop() {
         previousSubscribed = subscribed;
         if (advertising) {
             runTick(subscribed);
+        }
+        static TimeMs nextLoopHwm = 0;
+        if (now >= nextLoopHwm) {
+            nextLoopHwm = now + 10000;
+            updateStackHwm(loopStackHwmBytes);
         }
         const auto& status = bridge.snapshot();
         if (statusReports) {
